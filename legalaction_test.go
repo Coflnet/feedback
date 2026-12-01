@@ -186,9 +186,13 @@ func TestLegalActionNeverSilentlyAcceptsSpamScoredContent(t *testing.T) {
 
 func TestLegalActionDoesNotAcknowledgeStorageFailure(t *testing.T) {
 	app := newLegalActionApp(&memoryLegalActionStore{err: errors.New("database unavailable")})
+	errorsBefore := counterValue(errorsCounter)
 	status, body := postLegalAction(t, app, validLegalActionForm(t, app))
 	if status != fiber.StatusInternalServerError {
 		t.Fatalf("expected 500, got %d: %s", status, body)
+	}
+	if got := counterValue(errorsCounter) - errorsBefore; got != 1 {
+		t.Fatalf("storage failure raised the alerting counter by %v, want 1", got)
 	}
 }
 

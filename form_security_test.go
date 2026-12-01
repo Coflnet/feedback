@@ -6,6 +6,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,7 +15,7 @@ import (
 )
 
 func TestFormEmailValidation(t *testing.T) {
-	for _, email := range []string{"jane@example.com", "dazaaiii0x+cofltest@gmail.com", "o'connor@example.com"} {
+	for _, email := range []string{"jane@example.com", "dazaaiii0x+cofltest@gmail.com", "o'connor@example.com", "foo..bar@docomo.ne.jp", "foo.@docomo.ne.jp", ".foo@docomo.ne.jp", `"foo"@example.com`, "jürgen@müller.de"} {
 		if !looksLikeEmail(email) {
 			t.Errorf("valid mailbox rejected: %q", email)
 		}
@@ -167,6 +168,23 @@ func TestFormsRejectOversizedMultipartBodies(t *testing.T) {
 		_ = resp.Body.Close()
 		if resp.StatusCode != fiber.StatusRequestEntityTooLarge {
 			t.Fatalf("%s: got %d, want 413", path, resp.StatusCode)
+		}
+	}
+}
+
+func TestLegalActionAcceptsUnusualDotsInEmail(t *testing.T) {
+	for _, email := range []string{"foo..bar@docomo.ne.jp", "foo.@docomo.ne.jp", ".foo@docomo.ne.jp"} {
+		store := &memoryLegalActionStore{}
+		app := newLegalActionApp(store)
+		form := validLegalActionForm(t, app)
+		form.Set("email", email)
+		if status, _ := postLegalAction(t, app, form); status != http.StatusCreated {
+			t.Fatalf("%s: got %d, want 201", email, status)
+		}
+		header := (&mail.Address{Address: email}).String()
+		parsed, err := mail.ParseAddress(header)
+		if err != nil || parsed.Address != email {
+			t.Fatalf("receipt header %q does not address %q: %v", header, email, err)
 		}
 	}
 }

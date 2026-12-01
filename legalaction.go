@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -151,6 +152,9 @@ func (h *ContactHandler) postLegalAction(c *fiber.Ctx) error {
 	record.Declaration = record.canonicalDeclaration()
 	accepted, created, err := h.legalStore.AcceptLegalAction(record)
 	if err != nil || accepted == nil {
+		// The database error can contain submitted values, so it is not logged.
+		slog.Error("storing legal action failed")
+		errorsCounter.Inc()
 		return fiber.NewError(http.StatusInternalServerError, "could not persist legal action and receipt delivery")
 	}
 	if !created && !sameLegalActionSubmission(accepted, record) {
@@ -213,7 +217,9 @@ func normalizeRequestedEnd(value string) (string, error) {
 	return value, nil
 }
 
+// legalActionBadRequest logs only the fixed message, never submitted values.
 func legalActionBadRequest(c *fiber.Ctx, message string) error {
+	slog.Warn("legal action rejected", "reason", message)
 	return c.Status(http.StatusBadRequest).JSON(fiber.Map{"error": message})
 }
 

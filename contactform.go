@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/mail"
 	"os"
 	"regexp"
 	"strconv"
@@ -274,12 +273,14 @@ func (h *ContactHandler) postContact(c *fiber.Ctx) error {
 
 var emailRegex = regexp.MustCompile(`^[^@\s]+@[^@\s]+\.[^@\s]+$`)
 
+// looksLikeEmail blocks only what could alter mail headers or the SMTP
+// envelope. mail.ParseAddress is too strict: it refuses addresses that some
+// providers issued, such as foo..bar@docomo.ne.jp.
 func looksLikeEmail(s string) bool {
 	if !validFormText(s, 254) || strings.IndexFunc(s, unicode.IsControl) >= 0 {
 		return false
 	}
-	address, err := mail.ParseAddress(s)
-	return err == nil && address.Address == s && emailRegex.MatchString(s)
+	return !strings.ContainsAny(s, "<>(),;") && emailRegex.MatchString(s)
 }
 
 // Form text is stored verbatim: reject invalid encoding and NUL, not SQL or HTML syntax.
