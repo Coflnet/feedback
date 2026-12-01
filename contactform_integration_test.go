@@ -58,11 +58,11 @@ func newContactApp(t *testing.T) (*fiber.App, *ContactHandler) {
 	h := &ContactHandler{
 		secret:                []byte("integration-secret"),
 		difficulty:            3,
-		used:                  map[string]time.Time{},
+		challengeStore:        newMemoryChallengeStore(),
 		contactMailStore:      &memoryContactMailStore{},
 		contactMailConfigured: true,
 	}
-	app := fiber.New()
+	app := newFiberApp()
 	app.Get("/api/contact-form/challenge", h.getChallenge)
 	app.Post("/api/contact-form", h.postContact)
 	return app, h
@@ -227,7 +227,13 @@ func TestContactTooFastRejected(t *testing.T) {
 func TestContactBadPoWRejected(t *testing.T) {
 	app, _ := newContactApp(t)
 	form := validSolvedForm(t, app, "Jane", "jane@example.com", "hello there friend")
-	form.Set("nonce", "1") // not a valid solution for difficulty 3
+	for nonce := 0; ; nonce++ {
+		candidate := strconv.Itoa(nonce)
+		if !verifyPoW(form.Get("challenge"), candidate, 3) {
+			form.Set("nonce", candidate)
+			break
+		}
+	}
 	if code := postForm(t, app, form); code != 400 {
 		t.Fatalf("expected 400 protocol error, got %d", code)
 	}

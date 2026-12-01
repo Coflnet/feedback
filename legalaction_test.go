@@ -46,9 +46,9 @@ func newLegalActionApp(store LegalActionStore) *fiber.App {
 		legalStore:             store,
 		legalActionsConfigured: true,
 		legalRetentionYears:    6,
-		used:                   map[string]time.Time{},
+		challengeStore:         newMemoryChallengeStore(),
 	}
-	app := fiber.New()
+	app := newFiberApp()
 	app.Get("/api/contact-form/challenge", h.getChallenge)
 	app.Post("/api/legal-action", h.postLegalAction)
 	return app
@@ -440,12 +440,12 @@ func TestConcurrentLegalActionReplayCreatesOneAction(t *testing.T) {
 func TestLegalActionFailsClosedWhenDurableStorageIsUnconfigured(t *testing.T) {
 	store := &memoryLegalActionStore{}
 	h := &ContactHandler{
-		secret:     []byte("integration-secret"),
-		difficulty: 3,
-		legalStore: store,
-		used:       map[string]time.Time{},
+		secret:         []byte("integration-secret"),
+		difficulty:     3,
+		legalStore:     store,
+		challengeStore: newMemoryChallengeStore(),
 	}
-	app := fiber.New()
+	app := newFiberApp()
 	app.Get("/api/contact-form/challenge", h.getChallenge)
 	app.Post("/api/legal-action", h.postLegalAction)
 	status, body := postLegalAction(t, app, validLegalActionForm(t, app))
@@ -465,9 +465,9 @@ func TestLegalActionAcceptanceDoesNotDependOnSMTPDelivery(t *testing.T) {
 		legalStore:             store,
 		legalActionsConfigured: true,
 		legalRetentionYears:    6,
-		used:                   map[string]time.Time{},
+		challengeStore:         newMemoryChallengeStore(),
 	}
-	app := fiber.New()
+	app := newFiberApp()
 	app.Get("/api/contact-form/challenge", h.getChallenge)
 	app.Post("/api/legal-action", h.postLegalAction)
 	status, body := postLegalAction(t, app, validLegalActionForm(t, app))

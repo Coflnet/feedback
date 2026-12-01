@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -48,10 +47,16 @@ var submissionIDRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3
 
 func (h *ContactHandler) postLegalAction(c *fiber.Ctx) error {
 	c.Set("Cache-Control", "no-store")
+	if len(c.Request().Body()) > formBodyLimit {
+		return fiber.ErrRequestEntityTooLarge
+	}
 	if h.legalStore == nil || !h.legalActionsConfigured {
 		return fiber.NewError(http.StatusServiceUnavailable, "legal action storage unavailable")
 	}
 	if layer, reason := h.validateChallenge(c); layer != "" {
+		if layer == "storage" {
+			return fiber.NewError(http.StatusServiceUnavailable, "challenge storage unavailable")
+		}
 		return h.rejectBad(c, layer, reason)
 	}
 
@@ -183,7 +188,7 @@ func legalActionExpiry(receivedAt time.Time, years int) time.Time {
 
 func requiredLegalField(c *fiber.Ctx, name string, limit int) (string, error) {
 	value := strings.TrimSpace(c.FormValue(name))
-	if value == "" || !utf8.ValidString(value) || utf8.RuneCountInString(value) > limit {
+	if value == "" || !validFormText(value, limit) {
 		return "", fmt.Errorf("invalid %s", name)
 	}
 	return value, nil
@@ -191,7 +196,7 @@ func requiredLegalField(c *fiber.Ctx, name string, limit int) (string, error) {
 
 func optionalLegalField(c *fiber.Ctx, name string, limit int) (string, error) {
 	value := strings.TrimSpace(c.FormValue(name))
-	if !utf8.ValidString(value) || utf8.RuneCountInString(value) > limit {
+	if !validFormText(value, limit) {
 		return "", fmt.Errorf("invalid %s", name)
 	}
 	return value, nil

@@ -97,8 +97,8 @@ paths:
       description: >
         Multipart/urlencoded form submission protected by multiple anti-spam
         layers: a honeypot field, the proof-of-work challenge, a minimum
-        fill-time check, single-use challenge replay protection and a content
-        blacklist.
+        fill-time check, database-backed single-use challenge replay protection
+        and a content blacklist.
 
         The honeypot and content blacklist (layers a human never trips) are
         dropped silently with HTTP 200 so bots cannot tell they were caught.
@@ -117,9 +117,9 @@ paths:
             schema:
               type: object
               properties:
-                name: { type: string }
-                email: { type: string, format: email }
-                message: { type: string }
+                name: { type: string, maxLength: 200 }
+                email: { type: string, format: email, maxLength: 254 }
+                message: { type: string, maxLength: 10000 }
                 website: { type: string, description: "Honeypot; must be empty." }
                 challenge: { type: string }
                 ts: { type: string }
@@ -135,6 +135,12 @@ paths:
           description: >
             Protocol failure: invalid, expired, replayed or unsolved challenge,
             or malformed fields. Client may retry with a fresh challenge.
+        '413':
+          description: Form body exceeds 128 KiB.
+        '415':
+          description: Compressed request bodies (Content-Encoding) are not supported.
+        '503':
+          description: Challenge replay storage is unavailable; nothing was accepted.
         '500':
           description: >
             The submission could not be durably queued for email delivery, or
@@ -172,12 +178,16 @@ paths:
                 $ref: '#/components/schemas/LegalActionResponse'
         '400':
           description: Invalid, expired, replayed or unsolved challenge, or malformed fields.
+        '413':
+          description: Form body exceeds 128 KiB.
+        '415':
+          description: Compressed request bodies (Content-Encoding) are not supported.
         '409':
           description: The submission ID was already used for different declaration content.
         '500':
           description: The reference could not be generated, or the declaration and receipt job could not be committed.
         '503':
-          description: Durable legal-action storage or an approved retention period is not configured.
+          description: Durable legal-action or challenge replay storage is unavailable, or an approved retention period is not configured.
 
 components:
   schemas:

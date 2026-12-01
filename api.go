@@ -66,7 +66,8 @@ func NewApiHandler(databaseHandler *DatabaseHandler) *ApiHandler {
 	}
 }
 
-func (h *ApiHandler) startApi() error {
+// newFiberApp builds the app with the middleware every route depends on.
+func newFiberApp() *fiber.App {
 	app := fiber.New()
 	app.Use(cors.New(cors.Config{
 		AllowOrigins:     "https://pro.skyblock.bz,https://songvoter.coflnet.com,https://sky.coflnet.com,https://coflnet.com,https://www.coflnet.com",
@@ -75,6 +76,22 @@ func (h *ApiHandler) startApi() error {
 		AllowCredentials: false,
 		MaxAge:           600,
 	}))
+	app.Use(rejectEncodedBody)
+	return app
+}
+
+// rejectEncodedBody refuses compressed requests. Fiber's Body and fasthttp's
+// multipart parser decompress without a size limit, so a small request could
+// exhaust memory. Every header counts: Fiber uses the last one, not the first.
+func rejectEncodedBody(c *fiber.Ctx) error {
+	if len(c.Request().Header.PeekAll(fiber.HeaderContentEncoding)) > 0 {
+		return fiber.ErrUnsupportedMediaType
+	}
+	return c.Next()
+}
+
+func (h *ApiHandler) startApi() error {
+	app := newFiberApp()
 
 	// Try to locate openapi.yaml next to the executable, otherwise fall back
 	// to looking in the current working directory. If not found, we'll log

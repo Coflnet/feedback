@@ -9,12 +9,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/mail"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v2"
@@ -44,9 +45,12 @@ const contactChallengeTTL = 20 * time.Minute
 // pipeline challenge->submit trip this.
 const contactMinFillSeconds = 3
 
-// ContactHandler bundles the state needed to run the anti-spam contact form
-// endpoint: the HMAC secret used to sign challenges, the required proof-of-work
-// difficulty and a small in-memory cache to prevent challenge replay.
+type ContactChallengeStore interface {
+	ConsumeContactChallenge(string, time.Time) (bool, error)
+	PurgeExpiredContactChallenges(time.Time) error
+}
+
+// ContactHandler holds the challenge signer and shared replay store for both forms.
 type ContactHandler struct {
 	secret                 []byte
 	difficulty             int
@@ -55,9 +59,7 @@ type ContactHandler struct {
 	legalRetentionYears    int
 	contactMailStore       ContactEmailOutboxStore
 	contactMailConfigured  bool
-
-	mu   sync.Mutex
-	used map[string]time.Time // solved challenge nonce-token -> expiry, replay guard
+	challengeStore         ContactChallengeStore
 }
 
 func NewContactHandler(legalStore ...LegalActionStore) *ContactHandler {
@@ -82,30 +84,26 @@ func NewContactHandler(legalStore ...LegalActionStore) *ContactHandler {
 	h := &ContactHandler{
 		secret:     secret,
 		difficulty: difficulty,
-		used:       make(map[string]time.Time),
 	}
 	if len(legalStore) > 0 {
 		h.legalStore = legalStore[0]
 		h.contactMailStore, _ = legalStore[0].(ContactEmailOutboxStore)
+		h.challengeStore, _ = legalStore[0].(ContactChallengeStore)
 	}
-	go h.cleanupLoop()
+	if h.challengeStore != nil {
+		go h.cleanupLoop()
+	}
 	return h
 }
 
-// cleanupLoop periodically drops expired entries from the replay cache so it
-// doesn't grow without bound.
+// cleanupLoop removes expired replay keys from shared storage.
 func (h *ContactHandler) cleanupLoop() {
 	ticker := time.NewTicker(contactChallengeTTL)
 	defer ticker.Stop()
 	for range ticker.C {
-		now := time.Now()
-		h.mu.Lock()
-		for k, exp := range h.used {
-			if now.After(exp) {
-				delete(h.used, k)
-			}
+		if err := h.challengeStore.PurgeExpiredContactChallenges(time.Now().UTC()); err != nil {
+			slog.Error("purging expired contact challenges failed")
 		}
-		h.mu.Unlock()
 	}
 }
 
@@ -195,24 +193,34 @@ func (h *ContactHandler) validateChallenge(c *fiber.Ctx) (string, string) {
 	if age < contactMinFillSeconds {
 		return "timing", "submitted too fast"
 	}
-	if age > int64(contactChallengeTTL.Seconds()) {
+	if age >= int64(contactChallengeTTL.Seconds()) {
 		return "challenge", "challenge expired"
 	}
 	if !verifyPoW(challenge, nonce, difficulty) {
 		return "pow", "invalid proof of work"
 	}
 
-	h.mu.Lock()
-	if _, seen := h.used[challenge]; seen {
-		h.mu.Unlock()
+	if h.challengeStore == nil {
+		return "storage", "challenge replay storage unavailable"
+	}
+	accepted, err := h.challengeStore.ConsumeContactChallenge(challenge, time.Unix(ts, 0).Add(contactChallengeTTL))
+	if err != nil {
+		slog.Error("storing used contact challenge failed", "err", err)
+		errorsCounter.Inc()
+		return "storage", "challenge replay storage unavailable"
+	}
+	if !accepted {
 		return "replay", "challenge reused"
 	}
-	h.used[challenge] = time.Now().Add(contactChallengeTTL)
-	h.mu.Unlock()
 	return "", ""
 }
 
+const formBodyLimit = 128 * 1024
+
 func (h *ContactHandler) postContact(c *fiber.Ctx) error {
+	if len(c.Request().Body()) > formBodyLimit {
+		return fiber.ErrRequestEntityTooLarge
+	}
 	// Layer 1: honeypot. The form ships a hidden field named "website" that a
 	// human never sees or fills. Any value means an automated submitter.
 	if strings.TrimSpace(c.FormValue("website")) != "" {
@@ -222,6 +230,9 @@ func (h *ContactHandler) postContact(c *fiber.Ctx) error {
 	// Layer 2: proof-of-work challenge. Validate the signed challenge, its age
 	// and the submitted solution.
 	if layer, reason := h.validateChallenge(c); layer != "" {
+		if layer == "storage" {
+			return fiber.NewError(http.StatusServiceUnavailable, "challenge storage unavailable")
+		}
 		return h.rejectBad(c, layer, reason)
 	}
 
@@ -230,6 +241,9 @@ func (h *ContactHandler) postContact(c *fiber.Ctx) error {
 	email := strings.TrimSpace(c.FormValue("email"))
 	message := strings.TrimSpace(c.FormValue("message"))
 
+	if !validFormText(name, 200) || !validFormText(message, 10000) {
+		return h.rejectBad(c, "validation", "invalid name or message")
+	}
 	if email == "" || message == "" {
 		return h.rejectBad(c, "validation", "empty required field")
 	}
@@ -261,8 +275,14 @@ func (h *ContactHandler) postContact(c *fiber.Ctx) error {
 var emailRegex = regexp.MustCompile(`^[^@\s]+@[^@\s]+\.[^@\s]+$`)
 
 func looksLikeEmail(s string) bool {
-	if utf8.RuneCountInString(s) > 254 {
+	if !validFormText(s, 254) || strings.IndexFunc(s, unicode.IsControl) >= 0 {
 		return false
 	}
-	return emailRegex.MatchString(s)
+	address, err := mail.ParseAddress(s)
+	return err == nil && address.Address == s && emailRegex.MatchString(s)
+}
+
+// Form text is stored verbatim: reject invalid encoding and NUL, not SQL or HTML syntax.
+func validFormText(value string, limit int) bool {
+	return utf8.ValidString(value) && !strings.ContainsRune(value, 0) && utf8.RuneCountInString(value) <= limit
 }
