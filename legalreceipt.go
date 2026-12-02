@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,12 +12,46 @@ import (
 	"net"
 	"net/mail"
 	"net/smtp"
+	"net/textproto"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// legalDeliveryFailures counts failed SMTP deliveries of legal action mails,
+// by copy ("staff" or "receipt").
+var legalDeliveryFailures = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "legal_delivery_failures_total",
+	Help: "failed SMTP deliveries of legal action emails, by copy",
+}, []string{"copy"})
+
+// legalDeliveryOldestPending is the age in seconds of the oldest outbox row
+// whose copy is undelivered, 0 when none.
+var legalDeliveryOldestPending = promauto.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "legal_delivery_oldest_pending_seconds",
+	Help: "age of the oldest undelivered legal action email, by copy",
+}, []string{"copy"})
+
+func init() {
+	for _, copyName := range []string{copyStaff, copyReceipt} {
+		legalDeliveryFailures.WithLabelValues(copyName)
+		legalDeliveryOldestPending.WithLabelValues(copyName)
+	}
+}
+
+const (
+	copyStaff   = "staff"
+	copyReceipt = "receipt"
+
+	pendingGaugePoll = time.Minute
+)
+
+// Two sequential SMTP attempts (each at most 10 s dial + 30 s deadline) must
+// fit in receiptLease.
 const (
 	receiptBatchSize = 1 // Keep the lease longer than the maximum SMTP attempt.
 	receiptLease     = 2 * time.Minute
@@ -32,17 +68,23 @@ type LegalReceiptOutbox struct {
 	LockedUntil          *time.Time   `gorm:"index"`
 	AttemptCount         int          `gorm:"not null;default:0"`
 	SentAt               *time.Time   `gorm:"index"`
+	// StaffSentAt is set once the copy for the legal inbox was delivered, so
+	// retries of the customer receipt never resend it. SentAt means the
+	// customer receipt was delivered and the job is complete.
+	StaffSentAt *time.Time
 }
 
 type LegalReceiptOutboxStore interface {
 	ClaimLegalReceiptOutbox(time.Time, time.Duration, int) ([]LegalReceiptOutbox, error)
 	LoadLegalAction(string) (*LegalAction, error)
+	MarkLegalStaffCopySent(uint64, time.Time) error
 	MarkLegalReceiptSent(uint64, time.Time) error
 	RetryLegalReceipt(uint64, time.Time) error
 	PurgeExpiredLegalActions(time.Time) (int64, error)
 }
 
 type ReceiptMailer interface {
+	SendStaffCopy(*LegalAction) error
 	SendReceipt(*LegalAction) error
 }
 
@@ -99,15 +141,27 @@ func LegalActionRetentionFromEnv() (int, bool) {
 type SMTPReceiptMailer struct {
 	config SMTPConfig
 	inbox  mail.Address
+	// rootCAs overrides the system roots; only set by tests.
+	rootCAs *x509.CertPool
 }
 
 func NewSMTPReceiptMailer(config SMTPConfig, inbox mail.Address) *SMTPReceiptMailer {
 	return &SMTPReceiptMailer{config: config, inbox: inbox}
 }
 
+// SendStaffCopy delivers the receipt text to the legal inbox in its own SMTP
+// transaction, so a refused customer address can never block it.
+func (m *SMTPReceiptMailer) SendStaffCopy(action *LegalAction) error {
+	return m.send(
+		[]string{m.inbox.Address},
+		staffCopyEmail(m.config.From, m.inbox, action),
+	)
+}
+
+// SendReceipt delivers the receipt to the customer only.
 func (m *SMTPReceiptMailer) SendReceipt(action *LegalAction) error {
 	return m.send(
-		[]string{action.Email, m.inbox.Address},
+		[]string{action.Email},
 		receiptEmail(m.config.From, m.inbox, action),
 	)
 }
@@ -157,6 +211,7 @@ func (m *SMTPReceiptMailer) connect() (*smtp.Client, error) {
 	tlsConfig := &tls.Config{
 		ServerName: m.config.Host,
 		MinVersion: tls.VersionTLS12,
+		RootCAs:    m.rootCAs,
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	if m.config.Port == 465 {
@@ -197,10 +252,25 @@ func receiptEmail(from, replyTo mail.Address, action *LegalAction) string {
 	return legalActionEmail(
 		from,
 		mail.Address{Address: action.Email},
-		replyTo,
+		mail.Address{},
 		replyTo,
 		subject,
 		action.Reference+"-receipt",
+		action,
+	)
+}
+
+// staffCopyEmail renders the persisted receipt for the legal inbox, with the
+// customer as Reply-To so staff can answer directly.
+func staffCopyEmail(from, inbox mail.Address, action *LegalAction) string {
+	subject := fmt.Sprintf("Coflnet legal action %s: %s", action.Reference, action.Action)
+	return legalActionEmail(
+		from,
+		inbox,
+		mail.Address{},
+		mail.Address{Address: action.Email},
+		subject,
+		action.Reference+"-staff",
 		action,
 	)
 }
@@ -231,8 +301,55 @@ func plainTextEmail(from, to, cc, replyTo mail.Address, subject, messageID, body
 		"Content-Type: text/plain; charset=UTF-8",
 		"Content-Transfer-Encoding: 8bit",
 	)
-	normalizedBody := strings.ReplaceAll(body, "\n", "\r\n")
+	normalizedBody := normalizeLineBreaks(body)
 	return strings.Join(headers, "\r\n") + "\r\n\r\n" + normalizedBody + "\r\n"
+}
+
+// normalizeLineBreaks converts CRLF, lone CR and LF to CRLF. Browsers submit
+// textarea breaks as CRLF, which would otherwise become "\r\r\n".
+func normalizeLineBreaks(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	return strings.ReplaceAll(text, "\n", "\r\n")
+}
+
+// PendingDeliveryStore reports the creation time of the oldest outbox row per
+// undelivered copy; nil means none is pending.
+type PendingDeliveryStore interface {
+	OldestPendingLegalDeliveries() (staff, receipt *time.Time, err error)
+}
+
+// RunPendingGauge keeps legal_delivery_oldest_pending_seconds current. It
+// does not depend on SMTP being configured.
+func RunPendingGauge(ctx context.Context, store PendingDeliveryStore) {
+	ticker := time.NewTicker(pendingGaugePoll)
+	defer ticker.Stop()
+	UpdatePendingGauge(store, time.Now().UTC())
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			UpdatePendingGauge(store, now.UTC())
+		}
+	}
+}
+
+func UpdatePendingGauge(store PendingDeliveryStore, now time.Time) {
+	staff, receipt, err := store.OldestPendingLegalDeliveries()
+	if err != nil {
+		slog.Error("querying oldest pending legal deliveries failed")
+		return
+	}
+	legalDeliveryOldestPending.WithLabelValues(copyStaff).Set(ageSeconds(staff, now))
+	legalDeliveryOldestPending.WithLabelValues(copyReceipt).Set(ageSeconds(receipt, now))
+}
+
+func ageSeconds(createdAt *time.Time, now time.Time) float64 {
+	if createdAt == nil {
+		return 0
+	}
+	return max(0, now.Sub(*createdAt).Seconds())
 }
 
 type LegalReceiptWorker struct {
@@ -265,21 +382,77 @@ func (w *LegalReceiptWorker) ProcessOnce(now time.Time) {
 		return
 	}
 	for _, job := range jobs {
-		action, err := w.store.LoadLegalAction(job.LegalActionReference)
-		if err == nil {
-			err = w.mailer.SendReceipt(action)
-		}
-		if err == nil {
-			if err := w.store.MarkLegalReceiptSent(job.ID, time.Now().UTC()); err != nil {
-				slog.Error("marking legal receipt sent failed", "outbox_id", job.ID)
-			}
-			continue
-		}
-		next := now.Add(receiptRetryDelay(job.AttemptCount))
-		if err := w.store.RetryLegalReceipt(job.ID, next); err != nil {
-			slog.Error("scheduling legal receipt retry failed", "outbox_id", job.ID)
-		}
+		w.processJob(now, job)
 	}
+}
+
+// processJob delivers the staff copy first, then the customer receipt. A
+// failed staff copy schedules a retry without attempting the receipt.
+func (w *LegalReceiptWorker) processJob(now time.Time, job LegalReceiptOutbox) {
+	action, err := w.store.LoadLegalAction(job.LegalActionReference)
+	if err != nil {
+		slog.Error("loading legal action failed", "outbox_id", job.ID)
+		w.scheduleRetry(now, job)
+		return
+	}
+	if job.StaffSentAt == nil && !w.deliverStaffCopy(job, action) {
+		w.scheduleRetry(now, job)
+		return
+	}
+	if err := w.mailer.SendReceipt(action); err != nil {
+		w.recordFailure(job, copyReceipt, err)
+		w.scheduleRetry(now, job)
+		return
+	}
+	if err := w.store.MarkLegalReceiptSent(job.ID, time.Now().UTC()); err != nil {
+		slog.Error("marking legal receipt sent failed", "outbox_id", job.ID)
+	}
+}
+
+func (w *LegalReceiptWorker) deliverStaffCopy(job LegalReceiptOutbox, action *LegalAction) bool {
+	if err := w.mailer.SendStaffCopy(action); err != nil {
+		w.recordFailure(job, copyStaff, err)
+		return false
+	}
+	// Delivery is at least once: if marking keeps failing while the receipt
+	// keeps failing, the staff copy is resent on every retry (bounded by the
+	// backoff). A duplicate is acceptable, a missed staff copy is not.
+	if err := w.store.MarkLegalStaffCopySent(job.ID, time.Now().UTC()); err != nil {
+		slog.Error("marking legal staff copy sent failed", "outbox_id", job.ID)
+	}
+	return true
+}
+
+func (w *LegalReceiptWorker) scheduleRetry(now time.Time, job LegalReceiptOutbox) {
+	next := now.Add(receiptRetryDelay(job.AttemptCount))
+	if err := w.store.RetryLegalReceipt(job.ID, next); err != nil {
+		slog.Error("scheduling legal receipt retry failed", "outbox_id", job.ID)
+	}
+}
+
+// recordFailure counts and logs a failed delivery without personal data: the
+// SMTP error text is never logged because servers echo addresses in replies.
+// This counter does not page; the oldest-pending gauge covers stuck jobs.
+func (w *LegalReceiptWorker) recordFailure(job LegalReceiptOutbox, copyName string, err error) {
+	legalDeliveryFailures.WithLabelValues(copyName).Inc()
+	attrs := []any{
+		"outbox_id", job.ID,
+		"copy", copyName,
+		"attempt", job.AttemptCount,
+	}
+	slog.Error("legal action email delivery failed", append(attrs, smtpErrorAttr(err))...)
+}
+
+func smtpErrorAttr(err error) any {
+	var protocolErr *textproto.Error
+	if errors.As(err, &protocolErr) {
+		return slog.Int("smtp_code", protocolErr.Code)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return slog.String("kind", "connection")
+	}
+	return slog.String("kind", "other")
 }
 
 func (w *LegalReceiptWorker) RunPurger(ctx context.Context) {

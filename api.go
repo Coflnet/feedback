@@ -55,6 +55,7 @@ type ApiHandler struct {
 	databaseHandler interface {
 		LegalActionStore
 		LegalReceiptOutboxStore
+		PendingDeliveryStore
 		ContactEmailOutboxStore
 		SaveFeedback(*Feedback) error
 	}
@@ -135,6 +136,7 @@ func (h *ApiHandler) startApi() error {
 		return nil
 	})
 	go NewLegalReceiptWorker(h.databaseHandler, nil).RunPurger(workerContext)
+	go RunPendingGauge(workerContext, h.databaseHandler)
 	if smtpConfigured {
 		if contactInboxConfigured {
 			go NewContactEmailWorker(

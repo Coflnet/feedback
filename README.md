@@ -136,9 +136,21 @@ returned only after the complete declaration, server-generated reference and
 server receipt time have been committed to CockroachDB together with its email
 delivery state. The JSON response immediately contains the same reference and
 a complete durable text receipt. A background worker sends that exact persisted
-receipt to the requester and copies the configured legal inbox in the same SMTP
-transaction. That inbox is also the message's `Reply-To`, so replies reach the
-responsible staff mailbox directly without a duplicate internal-review email.
+receipt in two independent SMTP transactions. The staff copy goes first and only
+to the configured legal inbox, with the requester as `Reply-To`, so a refused or
+mistyped requester address can never keep staff from seeing the declaration.
+The requester receipt goes to the requester only, with the legal inbox as
+`Reply-To`. A staff copy that was delivered is recorded and not resent when
+the requester receipt is retried. Delivery is at least once: if recording the
+staff copy keeps failing while the receipt keeps failing, the staff copy is
+resent on each retry (bounded by the backoff). Failed deliveries are retried
+with backoff, counted in `legal_delivery_failures_total{copy="staff"|"receipt"}`
+(not paging) and logged with `outbox_id`, `copy`, `attempt` and either the SMTP
+reply code (`smtp_code`) or a fixed `kind` (`connection` or `other`), never
+addresses, names or error text. The gauge
+`legal_delivery_oldest_pending_seconds{copy="staff"|"receipt"}` is the age of
+the oldest undelivered staff copy or receipt (0 when none), updated every
+minute whether or not SMTP is configured; alert on it to detect stuck jobs.
 The outbox stores only a foreign-key reference to the legal-action record, not a
 second copy of its personal data.
 
@@ -199,9 +211,9 @@ Receipt sender, either an email address or a mailbox such as
 
 Required legal mailbox for operational review and processing of every accepted
 withdrawal or cancellation. It must be a valid address whose access is limited
-to authorized personnel. The requester receipt includes this mailbox as both
-`Cc` and `Reply-To`; the SMTP transaction is considered complete only after the
-server accepts both the requester and legal recipients.
+to authorized personnel. It receives its own copy of every receipt (staff
+copy, separate SMTP transaction) and is the `Reply-To` of the requester receipt.
+The requester receipt no longer copies it.
 
 ### LEGAL_ACTION_RETENTION_YEARS
 
@@ -210,7 +222,7 @@ received and sent commercial letters under § 257 HGB. If set, it must equal
 `6`; another value disables acceptance rather than silently changing the
 documented retention period. Each accepted record receives an indexed expiry
 at the start of the following year. A daily job deletes expired records only
-after the requester-and-legal receipt transaction is complete and while no
+after both the staff copy and the requester receipt were delivered and while no
 legal hold is set.
 
 ### retention policy required before production

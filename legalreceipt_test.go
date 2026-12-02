@@ -13,6 +13,7 @@ type memoryOutboxStore struct {
 	job         LegalReceiptOutbox
 	nextAttempt time.Time
 	sent        bool
+	staffMarks  int
 	retries     int
 	purged      int64
 }
@@ -27,6 +28,12 @@ func (s *memoryOutboxStore) ClaimLegalReceiptOutbox(now time.Time, _ time.Durati
 
 func (s *memoryOutboxStore) LoadLegalAction(string) (*LegalAction, error) {
 	return s.action, nil
+}
+
+func (s *memoryOutboxStore) MarkLegalStaffCopySent(_ uint64, at time.Time) error {
+	s.staffMarks++
+	s.job.StaffSentAt = &at
+	return nil
 }
 
 func (s *memoryOutboxStore) MarkLegalReceiptSent(_ uint64, _ time.Time) error {
@@ -47,6 +54,10 @@ func (s *memoryOutboxStore) PurgeExpiredLegalActions(time.Time) (int64, error) {
 type retryMailer struct {
 	failures int
 	sends    int
+}
+
+func (m *retryMailer) SendStaffCopy(*LegalAction) error {
+	return nil
 }
 
 func (m *retryMailer) SendReceipt(*LegalAction) error {
@@ -130,8 +141,8 @@ func TestReceiptEmailContainsCompleteServerReceipt(t *testing.T) {
 	if !strings.Contains(message, "To: <jane@example.com>") {
 		t.Fatalf("receipt email has wrong recipient: %s", message)
 	}
-	if !strings.Contains(message, "Cc: "+replyTo.String()) {
-		t.Fatalf("receipt email does not copy the legal inbox: %s", message)
+	if strings.Contains(message, "Cc:") {
+		t.Fatalf("receipt email must not copy the legal inbox: %s", message)
 	}
 	if !strings.Contains(message, "Reply-To: "+replyTo.String()) {
 		t.Fatalf("receipt email has wrong reply address: %s", message)
