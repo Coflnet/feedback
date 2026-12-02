@@ -4,11 +4,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -48,10 +48,16 @@ var submissionIDRegex = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3
 
 func (h *ContactHandler) postLegalAction(c *fiber.Ctx) error {
 	c.Set("Cache-Control", "no-store")
+	if len(c.Request().Body()) > formBodyLimit {
+		return fiber.ErrRequestEntityTooLarge
+	}
 	if h.legalStore == nil || !h.legalActionsConfigured {
 		return fiber.NewError(http.StatusServiceUnavailable, "legal action storage unavailable")
 	}
 	if layer, reason := h.validateChallenge(c); layer != "" {
+		if layer == "storage" {
+			return fiber.NewError(http.StatusServiceUnavailable, "challenge storage unavailable")
+		}
 		return h.rejectBad(c, layer, reason)
 	}
 
@@ -146,6 +152,9 @@ func (h *ContactHandler) postLegalAction(c *fiber.Ctx) error {
 	record.Declaration = record.canonicalDeclaration()
 	accepted, created, err := h.legalStore.AcceptLegalAction(record)
 	if err != nil || accepted == nil {
+		// The database error can contain submitted values, so it is not logged.
+		slog.Error("storing legal action failed")
+		errorsCounter.Inc()
 		return fiber.NewError(http.StatusInternalServerError, "could not persist legal action and receipt delivery")
 	}
 	if !created && !sameLegalActionSubmission(accepted, record) {
@@ -183,7 +192,7 @@ func legalActionExpiry(receivedAt time.Time, years int) time.Time {
 
 func requiredLegalField(c *fiber.Ctx, name string, limit int) (string, error) {
 	value := strings.TrimSpace(c.FormValue(name))
-	if value == "" || !utf8.ValidString(value) || utf8.RuneCountInString(value) > limit {
+	if value == "" || !validFormText(value, limit) {
 		return "", fmt.Errorf("invalid %s", name)
 	}
 	return value, nil
@@ -191,7 +200,7 @@ func requiredLegalField(c *fiber.Ctx, name string, limit int) (string, error) {
 
 func optionalLegalField(c *fiber.Ctx, name string, limit int) (string, error) {
 	value := strings.TrimSpace(c.FormValue(name))
-	if !utf8.ValidString(value) || utf8.RuneCountInString(value) > limit {
+	if !validFormText(value, limit) {
 		return "", fmt.Errorf("invalid %s", name)
 	}
 	return value, nil
@@ -208,7 +217,9 @@ func normalizeRequestedEnd(value string) (string, error) {
 	return value, nil
 }
 
+// legalActionBadRequest logs only the fixed message, never submitted values.
 func legalActionBadRequest(c *fiber.Ctx, message string) error {
+	slog.Warn("legal action rejected", "reason", message)
 	return c.Status(http.StatusBadRequest).JSON(fiber.Map{"error": message})
 }
 

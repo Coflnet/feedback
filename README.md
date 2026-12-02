@@ -110,9 +110,19 @@ Number of leading hex zeros required in the proof-of-work (default `4`, max `8`)
 
 ### CONTACT_CHALLENGE_SECRET
 HMAC secret for signing challenges. If unset, an ephemeral random secret is
-generated at startup (challenges won't survive a restart). Replay state is
-in-memory, so keep this service at one replica unless that state is moved to a
-shared store.
+generated at startup (challenges won't survive a restart). Replay state is stored
+in CockroachDB with a unique key shared by both forms, so used challenges remain
+rejected across restarts and replicas. Configure the same secret on every replica
+so challenges can be verified by any instance. Only the random challenge and
+expiry are stored; expired keys are periodically deleted.
+Both forms return `503` without accepting data if replay storage is unavailable.
+
+Contact submissions are limited to 200 characters for the optional name and
+10,000 characters for the message. All routes reject requests with a
+`Content-Encoding` header (`415`), because decompression is not size-limited.
+Both forms reject bodies over 128 KiB, invalid
+UTF-8 and NUL in persisted fields, and malformed email addresses. SQL queries
+use bound parameters; SQL-like text is kept as data, and receipts are plain text.
 
 ### CONTACT_BLOCKLIST
 Optional comma-separated extra keywords to reject, applied without a redeploy.

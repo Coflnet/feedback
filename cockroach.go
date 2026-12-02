@@ -33,6 +33,11 @@ type Feedback struct {
 	Timestamp              time.Time `json:"timestamp"`
 }
 
+type ContactChallenge struct {
+	Challenge string    `gorm:"primaryKey;size:32"`
+	ExpiresAt time.Time `gorm:"not null;index"`
+}
+
 type DatabaseHandler struct {
 	db *gorm.DB
 }
@@ -65,12 +70,25 @@ func (d *DatabaseHandler) migrations() error {
 		&LegalAction{},
 		&LegalReceiptOutbox{},
 		&ContactEmailOutbox{},
+		&ContactChallenge{},
 	)
 	if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+func (d *DatabaseHandler) ConsumeContactChallenge(challenge string, expiresAt time.Time) (bool, error) {
+	result := d.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&ContactChallenge{
+		Challenge: challenge,
+		ExpiresAt: expiresAt,
+	})
+	return result.RowsAffected == 1, result.Error
+}
+
+func (d *DatabaseHandler) PurgeExpiredContactChallenges(now time.Time) error {
+	return d.db.Where("expires_at <= ?", now).Delete(&ContactChallenge{}).Error
 }
 
 func (d *DatabaseHandler) QueueContactEmail(name, email, message string) error {
