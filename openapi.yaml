@@ -156,8 +156,9 @@ paths:
         complete declaration, server-generated reference and receipt timestamp
         have been committed to CockroachDB with email delivery state. The
         response immediately supplies a durable receipt; a background worker
-        additionally sends the receipt over TLS SMTP to the requester with the
-        configured legal inbox as Cc and Reply-To in the same transaction.
+        additionally sends the receipt over TLS SMTP in two separate transactions:
+        a copy to the configured legal inbox (Reply-To is the requester), then
+        the receipt to the requester (Reply-To is the legal inbox).
         SMTP or legal-inbox unavailability does not undo an accepted
         declaration: its delivery job remains queued.
       requestBody:

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -219,6 +220,38 @@ func (d *DatabaseHandler) LoadLegalAction(reference string) (*LegalAction, error
 		return nil, err
 	}
 	return &action, nil
+}
+
+// OldestPendingLegalDeliveries returns the creation time of the oldest outbox
+// row whose staff copy and whose customer receipt are still undelivered.
+func (d *DatabaseHandler) OldestPendingLegalDeliveries() (staff, receipt *time.Time, err error) {
+	staff, err = d.oldestOutboxCreatedAt("staff_sent_at IS NULL AND sent_at IS NULL")
+	if err != nil {
+		return nil, nil, err
+	}
+	receipt, err = d.oldestOutboxCreatedAt("sent_at IS NULL")
+	if err != nil {
+		return nil, nil, err
+	}
+	return staff, receipt, nil
+}
+
+func (d *DatabaseHandler) oldestOutboxCreatedAt(condition string) (*time.Time, error) {
+	var oldest sql.NullTime
+	err := d.db.Model(&LegalReceiptOutbox{}).
+		Where(condition).
+		Select("MIN(created_at)").
+		Scan(&oldest).Error
+	if err != nil || !oldest.Valid {
+		return nil, err
+	}
+	return &oldest.Time, nil
+}
+
+func (d *DatabaseHandler) MarkLegalStaffCopySent(id uint64, sentAt time.Time) error {
+	return d.db.Model(&LegalReceiptOutbox{}).
+		Where("id = ? AND staff_sent_at IS NULL", id).
+		Update("staff_sent_at", sentAt).Error
 }
 
 func (d *DatabaseHandler) MarkLegalReceiptSent(id uint64, sentAt time.Time) error {
