@@ -29,6 +29,7 @@ const (
 	reasonNotSelected      = "not_selected"
 	reasonEnded            = "ended"      // the contract ended before it was processed
 	reasonGooglePlay       = "googleplay" // staff cancel it in the Play Console
+	reasonResumed          = "resumed"    // was ending at lookup, renews again: never selected, so not cancelled
 	// reasonCancelRequested marks a contract Payments accepted a cancel for
 	// whose end date was not confirmed yet; a retry reports it as cancelled.
 	reasonCancelRequested = "cancel_requested"
@@ -198,6 +199,10 @@ func (w *LegalCancellationWorker) processContract(ctx context.Context, action *L
 		return settled(current, contractManualReview, reasonSuspended), nil
 	case isGooglePlay(current):
 		return settled(current, contractGooglePlay, reasonGooglePlay), nil
+	case !selectableAtLookup(contract):
+		// Only contracts the owner could select may be cancelled here; one that
+		// was already ending and was resumed meanwhile goes to staff.
+		return settled(current, contractManualReview, reasonResumed), nil
 	case requestedAfterPeriodEnd(action, current):
 		return settled(current, contractManualReview, reasonRequestedDate), nil
 	}

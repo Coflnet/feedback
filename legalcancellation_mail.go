@@ -301,6 +301,7 @@ var staffReasonTexts = map[string]string{
 	reasonNotSelected:      "not selected by the address owner",
 	reasonEnded:            "ended before it was processed",
 	reasonGooglePlay:       "Google Play subscription: cancel it in the Play Console",
+	reasonResumed:          "was already cancelled when the request arrived but renews again; not selectable, so not cancelled automatically",
 	reasonCancelRequested:  "Payments accepted the cancellation, the end date was not confirmed",
 }
 

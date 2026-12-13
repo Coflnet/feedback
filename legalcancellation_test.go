@@ -927,3 +927,27 @@ func TestContractThatEndedBeforeProcessingIsReportedAsEnded(t *testing.T) {
 	assertContainsAll(t, h.mailer.customer[1].Body, "- Premium (SkyCofl, Stripe): the contract has already ended")
 	assertContainsNone(t, h.mailer.customer[1].Body, "already cancelled")
 }
+
+func TestContractResumedAfterLookupIsNotCancelledWithoutSelection(t *testing.T) {
+	endsAt := cancellationNow.Add(48 * time.Hour)
+	ending := renewingContract("sub_1", "stripe")
+	ending.Status, ending.EndsAt = "cancelled", &endsAt
+	source := newFakeSource(ending, renewingContract("sub_2", "stripe"))
+	h := newCancellationHarness(newCancellationAction(), source)
+	h.awaitConfirmation(t)
+	h.confirm(t, "c2")
+	source.contracts[0].Status, source.contracts[0].EndsAt = "active", nil
+
+	h.runAt(cancellationNow.Add(time.Minute))
+
+	if strings.Join(source.cancelCalls, ",") != "acct-9137/sub_2" {
+		t.Fatalf("only the selected contract may be cancelled: %v", source.cancelCalls)
+	}
+	resumed := h.result(t).Contracts[0]
+	if resumed.State != contractManualReview || resumed.Reason != reasonResumed {
+		t.Fatalf("resumed contract = %#v", resumed)
+	}
+	if h.store.snapshot().Status != jobManualReview {
+		t.Fatal("a resumed contract needs staff")
+	}
+}
