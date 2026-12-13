@@ -1,0 +1,119 @@
+# Feedback's copy of BazaarPro-API docs/internal-api.openapi.yaml (only the
+# operations Feedback calls). Refresh with clients/generate.sh.
+openapi: 3.0.3
+info:
+  title: BazaarPro internal API
+  version: 1.0.0
+  description: |
+    Internal-only API of BazaarPro-API, served on a separate listener (`INTERNAL_PORT`, off unless set,
+    bound on 0.0.0.0) that is never exposed publicly. It has no CORS, cookies or sessions and none of the
+    public routes. Caller: the Feedback service, which resolves the email of a legal declaration
+    (section 312k BGB cancellation) to the Payments accounts it has to look at.
+
+    Authentication is conditional: when BazaarPro-API runs with a non-empty `INTERNAL_API_TOKEN`,
+    every request must carry `Authorization: Bearer <token>`; when the variable is unset the API is
+    protected by network policy only and accepts requests without a token.
+servers:
+  - url: http://bazaarpro-api.internal:3002
+    description: In-cluster address (adjust to the deployment)
+security:
+  - bearerAuth: []
+  - {}
+paths:
+  /internal/v1/payment-accounts:
+    post:
+      operationId: getPaymentAccounts
+      summary: Payments account ids of a BazaarPro user email
+      description: |
+        Returns the Payments user ids that hold the subscriptions of every BazaarPro user whose email
+        equals the submitted one (case-insensitive, exact match). The email account id is the email, or
+        its MD5 hex digest when longer than 32 characters (as the Payments calls do); the coflnet account
+        id is the linked Coflnet user id. Several users can match (different spellings of the address).
+        Results are de-duplicated. More than 50 matching users is treated as an error (503) rather than
+        returning a partial list. No match yields an empty list. POST keeps the email out of URLs and
+        access logs; it is never logged.
+      security:
+        - bearerAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentAccountsRequest'
+      responses:
+        '200':
+          description: The matching accounts (possibly none)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentAccountsResponse'
+        '400':
+          description: Malformed JSON, missing or invalid `email`, or a body larger than 2 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: invalid_request
+        '401':
+          description: A token is required and the bearer token is missing or wrong
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: unauthorized
+        '503':
+          description: The user database is unavailable, or more than 50 users match the email; retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: unavailable
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Required only when the server has `INTERNAL_API_TOKEN` set (non-empty); otherwise the token is
+        not checked. Compared in constant time.
+  schemas:
+    PaymentAccountsRequest:
+      type: object
+      additionalProperties: false
+      required: [email]
+      properties:
+        email:
+          type: string
+          minLength: 1
+          maxLength: 254
+    PaymentAccountsResponse:
+      type: object
+      additionalProperties: false
+      required: [accounts]
+      properties:
+        accounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/PaymentAccount'
+    PaymentAccount:
+      type: object
+      additionalProperties: false
+      required: [kind, paymentUserId]
+      properties:
+        kind:
+          type: string
+          enum: [email, coflnet]
+        paymentUserId:
+          type: string
+          description: The user id to use in Payments calls
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          enum: [invalid_request, unauthorized, unavailable, not_found]

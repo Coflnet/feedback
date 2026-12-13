@@ -1,0 +1,156 @@
+{
+  "openapi": "3.0.4",
+  "info": {
+    "title": "Payments",
+    "license": {
+      "name": "MIT"
+    },
+    "version": "0.0.1"
+  },
+  "paths": {
+    "/api/Subscription/u/{userId}": {
+      "get": {
+        "tags": [
+          "Subscription"
+        ],
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/UserSubscription"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "operationId": "GetUserSubscriptions"
+      }
+    },
+    "/api/Subscription/cancel/{subscriptionId}": {
+      "delete": {
+        "tags": [
+          "Subscription"
+        ],
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subscriptionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        },
+        "operationId": "CancelSubscription"
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "UserSubscription": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "product": {
+            "$ref": "#/components/schemas/Product"
+          },
+          "providerSlug": {
+            "type": "string",
+            "nullable": true
+          },
+          "externalId": {
+            "type": "string",
+            "nullable": true
+          },
+          "renewsAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "endsAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "status": {
+            "type": "string",
+            "nullable": true
+          },
+          "providerPlanId": {
+            "maxLength": 64,
+            "type": "string",
+            "description": "The provider's id for the price/plan currently billed (Stripe price id, PayPal plan id).",
+            "nullable": true
+          },
+          "canResume": {
+            "type": "boolean",
+            "description": "Whether a cancelled subscription can be resumed with its provider (response only)"
+          },
+          "manageUrl": {
+            "type": "string",
+            "description": "Where the buyer can manage the subscription with its provider (response only)",
+            "nullable": true
+          },
+          "checkoutCountry": {
+            "maxLength": 2,
+            "type": "string",
+            "description": "The buyer country the checkout was priced for (the VAT country of direct sales), fixed for the subscription's lifetime.\r\nNull for Lemon Squeezy subscriptions. The US direct subscription cap counts by it.",
+            "nullable": true
+          },
+          "checkoutRegion": {
+            "maxLength": 3,
+            "type": "string",
+            "description": "The buyer's state or province at checkout (ISO 3166-2 subdivision code without the country prefix, e.g. \"CA\"), from the edge\r\nat checkout time, fixed for the subscription's lifetime. Null when unknown (and for subscriptions made before it existed).\r\nThe US direct subscription cap counts by it (indexed together with the country and status).",
+            "nullable": true
+          }
+        }
+      },
+      "Product": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "maxLength": 80,
+            "type": "string",
+            "description": "Title of this product",
+            "nullable": true
+          },
+          "slug": {
+            "maxLength": 32,
+            "type": "string",
+            "description": "unique Slug for this product",
+            "nullable": true
+          }
+        }
+      }
+    }
+  }
+}

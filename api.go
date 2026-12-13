@@ -55,7 +55,10 @@ type ApiHandler struct {
 	databaseHandler interface {
 		LegalActionStore
 		LegalReceiptOutboxStore
+		LegalCancellationStore
 		PendingDeliveryStore
+		PendingCancellationStore
+		CancellationConfirmationStore
 		ContactEmailOutboxStore
 		SaveFeedback(*Feedback) error
 	}
@@ -137,6 +140,8 @@ func (h *ApiHandler) startApi() error {
 	})
 	go NewLegalReceiptWorker(h.databaseHandler, nil).RunPurger(workerContext)
 	go RunPendingGauge(workerContext, h.databaseHandler)
+	go RunCancellationPendingGauge(workerContext, h.databaseHandler)
+	var cancellationWorker *LegalCancellationWorker
 	if smtpConfigured {
 		if contactInboxConfigured {
 			go NewContactEmailWorker(
@@ -147,10 +152,9 @@ func (h *ApiHandler) startApi() error {
 			slog.Warn("contact form inbox is not configured; contact-form submissions are rejected")
 		}
 		if inboxConfigured {
-			go NewLegalReceiptWorker(
-				h.databaseHandler,
-				NewSMTPReceiptMailer(smtpConfig, legalActionInbox),
-			).Run(workerContext)
+			mailer := NewSMTPReceiptMailer(smtpConfig, legalActionInbox)
+			go NewLegalReceiptWorker(h.databaseHandler, mailer).Run(workerContext)
+			cancellationWorker = h.startCancellationWorker(workerContext, mailer)
 		}
 	} else {
 		slog.Warn("SMTP is not configured; accepted legal-action email jobs remain queued and contact-form submissions are rejected")
@@ -161,6 +165,13 @@ func (h *ApiHandler) startApi() error {
 	if !retentionConfigured {
 		slog.Warn("legal action retention override is invalid; legal action endpoint is disabled")
 	}
+	wakeCancellationWorker := func() {}
+	if cancellationWorker != nil {
+		wakeCancellationWorker = cancellationWorker.Wake
+	} else {
+		slog.Warn("automatic cancellation processing is off (needs PAYMENTS_BASE_URL, SKY_INDEXER_BASE_URL, SMTP and the legal inbox); cancellation jobs remain queued")
+	}
+	registerCancellationConfirmation(app, newCancellationConfirmationHandler(h.databaseHandler, wakeCancellationWorker))
 
 	// Serve OpenAPI spec (embedded) and a minimal Swagger UI
 	app.Get("/openapi.yaml", func(c *fiber.Ctx) error {
@@ -199,6 +210,24 @@ func (h *ApiHandler) startApi() error {
 	})
 
 	return app.Listen(":3000")
+}
+
+// startCancellationWorker starts automatic cancellation processing when its
+// contract sources are configured; nil means it is off.
+func (h *ApiHandler) startCancellationWorker(ctx context.Context, mailer CancellationMailer) *LegalCancellationWorker {
+	sources, ok, err := ContractSourcesFromEnv()
+	if err != nil {
+		// The error names only configuration problems, never addresses or tokens.
+		slog.Error("creating the contract source clients failed; automatic cancellation processing is off", "error", err.Error())
+		return nil
+	}
+	if !ok {
+		return nil
+	}
+	confirmBaseURL := ConfirmBaseURLFromEnv(os.Getenv("LEGAL_CONFIRM_BASE_URL"))
+	worker := NewLegalCancellationWorker(h.databaseHandler, sources, mailer, confirmBaseURL)
+	go worker.Run(ctx)
+	return worker
 }
 
 func (h *ApiHandler) healthRequest(c *fiber.Ctx) error {

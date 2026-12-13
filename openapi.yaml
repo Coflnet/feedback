@@ -161,6 +161,13 @@ paths:
         the receipt to the requester (Reply-To is the legal inbox).
         SMTP or legal-inbox unavailability does not undo an accepted
         declaration: its delivery job remains queued.
+        A cancellation is additionally queued for automatic processing in the
+        same transaction. After the receipt was delivered, the service looks up
+        the subscriptions of the submitted email address and mails the address a
+        confirmation link (or tells it that no active contract was found).
+        Nothing is cancelled until the address owner confirms through the
+        cancellation endpoints below; otherwise staff process the declaration.
+        See the README.
       requestBody:
         required: true
         content:
@@ -189,6 +196,95 @@ paths:
           description: The reference could not be generated, or the declaration and receipt job could not be committed.
         '503':
           description: Durable legal-action or challenge replay storage is unavailable, or an approved retention period is not configured.
+  /api/legal-action/cancellation/view:
+    post:
+      summary: Show a cancellation awaiting or after confirmation
+      description: >
+        Called by https://coflnet.com/cancel-contract/confirm with the token from
+        the confirmation link's fragment. The token stays valid for viewing
+        until it expires (30 days after the mail), also after a decision; the
+        page polls this endpoint after confirming. Dates are UTC.
+        Unknown, expired and malformed tokens all answer 404 not_found.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancellationTokenRequest'
+      responses:
+        '200':
+          description: The declaration and its contracts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CancellationView'
+        '400':
+          description: '`{"error":"invalid_request"}`: the body is not JSON.'
+        '404':
+          description: '`{"error":"not_found"}`: unknown, expired or malformed token.'
+        '413':
+          description: '`{"error":"too_large"}`: the body exceeds 4 KiB.'
+        '429':
+          description: '`{"error":"rate_limited"}`: more than 60 requests per minute for one token, or the shared budget of 600 unknown, expired or malformed tokens per minute is used up. While it is, tokens not resolved in the last hour are refused without a lookup; tokens resolved recently keep working.'
+        '503':
+          description: '`{"error":"unavailable"}`: storage unavailable.'
+  /api/legal-action/cancellation/confirm:
+    post:
+      summary: Confirm the cancellation of selected contracts
+      description: >
+        The address owner confirms the declaration for the given contracts
+        (non-empty, each a selectable contract id of this declaration).
+        Proves control of the email address, so every selected contract is
+        cancelled at the end of its current period; Google Play subscriptions
+        are not selectable. Single use together with reject.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancellationConfirmRequest'
+      responses:
+        '202':
+          description: '`{"status":"confirmed"}`: processing starts at once; poll view.'
+        '400':
+          description: '`{"error":"invalid_selection"}` or `{"error":"invalid_request"}`.'
+        '404':
+          description: '`{"error":"not_found"}`: unknown, expired or malformed token.'
+        '409':
+          description: '`{"error":"already_decided"}`: confirmed or rejected before.'
+        '413':
+          description: '`{"error":"too_large"}`'
+        '429':
+          description: '`{"error":"rate_limited"}`'
+        '503':
+          description: '`{"error":"unavailable"}`'
+  /api/legal-action/cancellation/reject:
+    post:
+      summary: State that the address owner did not submit the declaration
+      description: >
+        Nothing is cancelled automatically; staff are informed and the
+        declaration stays on file. The customer gets no further mail.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancellationTokenRequest'
+      responses:
+        '200':
+          description: '`{"status":"rejected"}`'
+        '400':
+          description: '`{"error":"invalid_request"}`'
+        '404':
+          description: '`{"error":"not_found"}`: unknown, expired or malformed token.'
+        '409':
+          description: '`{"error":"already_decided"}`: confirmed or rejected before.'
+        '413':
+          description: '`{"error":"too_large"}`'
+        '429':
+          description: '`{"error":"rate_limited"}`'
+        '503':
+          description: '`{"error":"unavailable"}`'
 
 components:
   schemas:
@@ -291,3 +387,78 @@ components:
           type: string
           description: Complete server-generated text receipt.
       required: [reference, receivedAt, receipt]
+    CancellationTokenRequest:
+      type: object
+      properties:
+        token:
+          type: string
+          description: The token from the confirmation link fragment (#t=...), 43 characters base64url.
+      required: [token]
+    CancellationConfirmRequest:
+      type: object
+      properties:
+        token:
+          type: string
+        contractIds:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: string
+      required: [token, contractIds]
+    CancellationView:
+      type: object
+      properties:
+        reference:
+          type: string
+          example: LA-92af8313868168114d4dacbef46c33a2
+        receivedAt:
+          type: string
+          format: date-time
+        language:
+          type: string
+          enum: [en, de]
+        status:
+          type: string
+          enum: [awaiting_confirmation, confirmed, processing, done, rejected, failed, manual_review]
+        contracts:
+          type: array
+          items:
+            $ref: '#/components/schemas/CancellationContract'
+      required: [reference, receivedAt, language, status, contracts]
+    CancellationContract:
+      type: object
+      description: A contract found for the address. Account ids, emails and subscription ids are never exposed.
+      properties:
+        id:
+          type: string
+          description: Opaque id, stable per declaration (c1, c2, ...).
+        service:
+          type: string
+          example: SkyCofl
+          description: SkyCofl, BazaarPro, ...
+        product:
+          type: string
+          nullable: true
+        provider:
+          type: string
+          description: Payments provider slug as is (stripe, paypal, lemonsqueezy, googleplay, ...).
+        state:
+          type: string
+          enum: [renewing, ending, cancelled, googleplay, manual_review, failed]
+        renewsAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: End of the current period of a contract that renews; null once it has an end date.
+        endsAt:
+          type: string
+          format: date-time
+          nullable: true
+        selectable:
+          type: boolean
+          description: Can be passed to confirm (only while awaiting confirmation).
+        notSelected:
+          type: boolean
+          description: The owner confirmed without selecting this selectable contract, so it is not cancelled and continues; its state is the one seen at lookup. False before a decision and for contracts that were never selectable.
+      required: [id, service, product, provider, state, renewsAt, endsAt, selectable, notSelected]

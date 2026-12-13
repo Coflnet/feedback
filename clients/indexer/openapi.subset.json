@@ -1,0 +1,56 @@
+{
+  "openapi": "3.0.4",
+  "info": {
+    "title": "SkyIndexer",
+    "version": "v1"
+  },
+  "paths": {
+    "/User/{email}": {
+      "get": {
+        "tags": [
+          "User"
+        ],
+        "parameters": [
+          {
+            "name": "email",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleUser"
+                }
+              }
+            }
+          }
+        },
+        "operationId": "GetUser"
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "GoogleUser": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "email": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      }
+    }
+  }
+}
