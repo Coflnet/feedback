@@ -34,6 +34,8 @@ func TestMigrationModelsUseUniqueConstraints(t *testing.T) {
 	}{
 		{name: "legal action submission", model: &LegalAction{}, field: "SubmissionID"},
 		{name: "legal receipt reference", model: &LegalReceiptOutbox{}, field: "LegalActionReference"},
+		{name: "legal cancellation reference", model: &LegalCancellationJob{}, field: "LegalActionReference"},
+		{name: "legal cancellation token hash", model: &LegalCancellationJob{}, field: "TokenHash"},
 	}
 
 	for _, test := range tests {

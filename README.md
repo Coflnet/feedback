@@ -225,13 +225,296 @@ at the start of the following year. A daily job deletes expired records only
 after both the staff copy and the requester receipt were delivered and while no
 legal hold is set.
 
+### automatic cancellation processing
+
+Many cancellation declarations come from people without a contract. Every
+accepted `cancellation` (not `withdrawal`) therefore also gets a durable
+`legal_cancellation_jobs` row, created in the same transaction as the
+declaration and its receipt outbox row. A background worker processes a job
+only after the customer receipt of the same declaration was delivered, so the
+receipt always arrives first. Claiming, leasing and backoff work like the
+receipt outbox.
+
+Nobody verifies that the submitter controls the email address, so the
+service never cancels anything on the submission alone. It looks the
+contracts up, mails the address a confirmation link, and cancels only what
+the address owner confirms. Staff processing of the declaration stays the
+baseline; the link is a shortcut. The declaration is effective on receipt
+either way, and the mails say so.
+
+0. **Stale declarations.** A job first picked up more than 7 days after the
+   declaration was received (e.g. the feature was off or broken meanwhile)
+   is not looked up and the customer gets no mail: it ends as `stale`
+   (logged with the job id, counted in the `stale` outcome) and staff
+   process the declaration from its staff copy, as before this feature.
+1. **Lookup.** The contract sources are asked for the submitted address
+   (see below). Expired, ended and never completed (`pending`) subscriptions
+   do not count. Any upstream error is retried (8 attempts, about two hours),
+   then staff get a `lookup_failed` mail; an error never produces a "not
+   found" mail.
+   - Nothing active: the customer is told that no active subscription was
+     found for the address *in our systems* and asked to contact
+     support@coflnet.com with more information; staff get a copy.
+   - Only contracts nobody can cancel here (already ending, Google Play): the
+     customer gets their status without a link; staff get a copy. Google
+     Play contracts make the job `manual_review`: staff cancel them in the
+     Google Play Console (ACTION REQUIRED in the staff mail), and the
+     customer is told "we will take care of it; you can also cancel it
+     yourself in Google Play: <link>".
+   - Otherwise: a confirmation token is created (32 random bytes, base64url;
+     only its SHA-256 hash is stored, valid 30 days) and the customer gets the
+     **confirmation mail** (en/de by form language) listing the contracts with
+     their renewal or end dates and the link
+     `https://coflnet.com/cancel-contract/confirm#t=<token>`
+     (`/de/cancel-contract/confirm` in German). The token is in the URL
+     fragment, so it never reaches server logs or referrers. Staff get a copy
+     listing the contracts. If the confirmation mail fails, the retry replaces
+     the token (only its hash is kept) and the mail gets a new Message-ID.
+     Known risk (accepted): if the mail went out but recording that failed,
+     the retry also replaces the token, so the first mail's link answers 404
+     and the owner has to use the second mail.
+2. **Staff fallback.** If the owner neither confirms nor rejects by
+   `max(confirmation mail sent + 12 h, min(lookup + 72 h, earliest renewal of
+   a cancellable contract − 24 h))`, staff get "unconfirmed cancellation,
+   process manually"; the owner always gets at least 12 hours to answer. The
+   time is stored together with the token when the confirmation mail is
+   sent. The job status is re-read right before the fallback mail, so a
+   decision that arrived meanwhile suppresses it. The fallback mail warns
+   that the declarant's identity and control of the address are unverified,
+   that the owner can still answer "I did not submit this cancellation"
+   until the link expires, and that staff must re-check the job status
+   before acting. The link stays
+   usable until it expires; a later confirmation is still executed
+   (cancelling an already ending subscription changes nothing). When the
+   link expires unused, the job ends (`expired`).
+3. **Confirm** (page → `POST /api/legal-action/cancellation/confirm`) with
+   the selected contracts wakes the worker. Ownership is now proven, so every
+   selected contract is cancelled at the end of its period
+   (`DELETE /api/Subscription/cancel/{externalId}?userId=<account>`),
+   including PayPal, whose cancellations cannot be resumed. The end date is
+   read back from Payments. Per contract:
+   - Google Play cannot be cancelled by us (and is not selectable): the job
+     becomes `manual_review`, staff cancel it in the Google Play Console, and
+     the customer is told that we take care of it and that they can also
+     cancel it themselves at
+     https://play.google.com/store/account/subscriptions.
+   - Selectable contracts the owner left unchecked are not cancelled, do not
+     need staff and are listed as "not selected by you, the contract
+     continues" (`notSelected: true` in the view).
+   - A contract that ended between lookup and confirmation is listed as
+     "the contract has already ended", never as cancelled.
+   - `past_due`, paused, unpaid or unknown status, or no longer listed:
+     staff (`manual_review`). Payments confirms Stripe cancellations only for
+     active/trialing subscriptions.
+   - A requested end date later than the contract's current period end (as a
+     date in the customer's zone): staff. An earlier date or "earliest
+     possible": cancelled at period end, the earliest possible date.
+   - Payments refuses the cancel (HTTP 400): that contract `failed`, staff
+     take over; the others continue. Payments' `SubscriptionBusyException`
+     shares HTTP 400 and is recognised by its message and retried; a
+     dedicated slug or 409 in Payments would be sturdier.
+   - Transient errors and a cancel whose end date does not show up yet are
+     retried with the progress kept (a contract already cancelled is never
+     cancelled again); after 8 attempts the rest fail to staff. A contract
+     is marked `cancel_requested` before the cancel call and keeps the mark
+     on transport errors, so a cancel whose response was lost (Payments
+     cancelled, the answer timed out) is reported as cancelled by us on the
+     retry rather than as already ending.
+   An `extraordinary` termination is cancelled at period end and both mails
+   say that staff review the request for extraordinary termination.
+   The **result mail** goes to the customer (each contract's end date) and to
+   staff; job status `done`, `manual_review` or `failed`.
+4. **Reject** ("I did not submit this", `POST .../reject`): staff get
+   "address owner says they did not submit this declaration"; nothing is
+   cancelled, the customer gets no further mail, the declaration stays on
+   file.
+
+Dates in customer mails are shown in each contract's customer zone: Payments'
+`checkoutCountry`/`checkoutRegion` of the subscription map to an IANA zone
+(`timezone.go`: countries with a single zone from tzdata `zone.tab`, generated
+into `timezones_gen.go` by `tools/tzgen/generate.sh` from a pinned, checksummed
+tzdata release; a US state table; a few multi-zone countries where one zone
+covers practically everyone). Without a known zone (Lemon Squeezy has no
+country, most multi-zone countries) dates are in UTC. The zone is always
+named, plus the UTC time: `9 January 2027, 12:30 (America/New_York) (17:30
+UTC)`. The receipt time uses the contracts' common zone, else UTC. Staff mails
+use UTC. The zone database is embedded in the binary (`time/tzdata`).
+Payments `GET /User/{userId}` (IP address, ZIP code) is never called.
+
+Mails (all recorded separately, rendered from stored state so retries resend
+identical text):
+
+| mail | to | Message-ID |
+| --- | --- | --- |
+| lookup notice (contracts found / not found / lookup failed) | staff | `<ref>-cancellation-staff` |
+| not found | customer | `<ref>-cancellation` |
+| confirmation link | customer | `<ref>-cancellation-confirm-<hash prefix>` |
+| unconfirmed, process manually | staff | `<ref>-cancellation-unconfirmed` |
+| result | staff | `<ref>-cancellation-result-staff` |
+| result | customer | `<ref>-cancellation-result` |
+| owner rejected | staff | `<ref>-cancellation-rejected` |
+
+Staff mails are English, go to the legal inbox with Reply-To the customer and
+list each contract with service, provider, product, plan, subscription id,
+Payments account, status, dates and checkout country. Contracts found via a
+BazaarPro login email are marked "found via the BazaarPro login email
+(unverified at signup)". Customer mails are
+en/de with Reply-To support@coflnet.com; each delivered customer mail extends
+the declaration's retention like the receipt.
+
+Metrics: `legal_cancellation_outcomes_total{outcome}` counts jobs entering a
+status (`not_found`, `lookup_failed`, `awaiting_confirmation`, `confirmed`,
+`rejected`, `expired`, `done`, `manual_review`, `failed`, `stale`);
+`legal_cancellation_failures_total{stage="upstream"|"staff_mail"|"customer_mail"}`;
+`legal_cancellation_oldest_pending_seconds` is how long the longest-waiting
+job has been waiting for the service (jobs waiting for the address owner count
+only once their staff fallback is due; 0 when none; updated every minute even
+while the feature is off). Logs carry the job id, attempt, status and an error
+kind or HTTP status, never addresses, names, tokens or upstream bodies.
+
+#### contract sources
+
+A `ContractSource` finds, refreshes and cancels the contracts of an address
+with one backend; `ContractSourcesFromEnv` (contractsource.go) is the
+registry. Today there is one, `sky-payments` (`PAYMENTS_BASE_URL`), which
+asks two account resolvers and merges their subscriptions. Repeated Payments
+user ids are listed once (the first resolver's, i.e. the Coflnet account
+found by its own email wins over the same account reached through
+BazaarPro), and repeated external ids are dropped:
+
+- **Coflnet account**: SkyIndexer `GET /User/{email}` gives the numeric
+  account id. The answer is accepted only if the account's email equals the
+  submitted one (case-insensitive), because that endpoint also matches
+  numeric and Google ids. SkyIndexer has no error handler for its
+  `user_not_found` exception, so a missing account is a 500 whose body
+  contains `user_not_found`; only that counts as "no account". Subscriptions
+  whose product slug starts with `l_bazaarpro` are labelled BazaarPro, the
+  rest SkyCofl.
+- **BazaarPro accounts** (`BAZAARPRO_INTERNAL_URL` set): BazaarPro-API's
+  internal `POST /internal/v1/payment-accounts` `{"email":...}` returns the
+  Payments user ids of every BazaarPro user with that login email
+  (case-insensitive): `kind: email` (the login email, or its MD5 hex as
+  `normalizeUserId`) and `kind: coflnet` (the linked Coflnet account). Each
+  is listed in Payments; `email` subscriptions are BazaarPro. Of a `coflnet`
+  account only BazaarPro plans (slug prefix `l_bazaarpro`, as accounts.ts
+  `isBazaarProProduct`) are taken: the BazaarPro login email is unverified,
+  so it must not reach the account's SkyCofl contracts, which only the
+  account's own email finds (Coflnet resolver above, whose full listing wins
+  the dedupe). The email-as-id accounts (submitted spelling and lowercase)
+  are listed too, because deleting a BazaarPro user does not cancel its
+  Payments subscriptions and the endpoint then returns nothing. Only
+  `200 {"accounts":[]}` means "no BazaarPro user"; every other answer (400, 401, 503, an unknown path's 404, a
+  missing list, an unknown kind, a timeout) is an upstream error and the
+  lookup is retried, never a "not found" mail, and never falls back to the
+  email guess alone. A 401 is also logged as a credentials misconfiguration
+  (without the token, at most once per 10 minutes).
+- **BazaarPro email account** (fallback, only while `BAZAARPRO_INTERNAL_URL`
+  is unset): BazaarPro books subscriptions on the login email as Payments
+  user id (MD5 hex when longer than 32 UTF-16 units, as BazaarPro-API
+  `normalizeUserId`). It stores emails as typed at signup, so the submitted
+  spelling and its lowercase form are asked. Everything there is BazaarPro.
+
+Gaps: legacy BazaarPro subscriptions billed by BazaarPro's own Stripe account
+(`user.subscriptionId`) are not reachable. BazaarPro emails are not verified
+at signup, so a BazaarPro account may hold subscriptions of someone who used
+the address without owning it; staff mails mark every contract reached
+through a BazaarPro login email (both kinds of the endpoint and the
+fallback). In fallback mode, BazaarPro subscriptions booked on a linked
+Coflnet account are only found when the submitted address is that Coflnet
+account's email (a customer who logs into BazaarPro with one address but
+pays through a Coflnet account with another is missed); configuring
+`BAZAARPRO_INTERNAL_URL` closes this gap. The "not found" staff mail lists
+what was searched and these gaps for the running configuration. This is why
+the "not found" customer mail does not claim certainty and keeps the
+support@coflnet.com hint.
+
+Another Payments instance (ane/tab/dash payments) is one more
+`newPaymentsContractSource` entry with its base URL and resolvers; a
+non-Payments backend implements `ContractSource`. The flow does not change.
+Every configured source must answer for a lookup to succeed.
+
+#### confirmation endpoints
+
+`POST /api/legal-action/cancellation/view`, `/confirm` and `/reject` (JSON,
+see openapi.yaml) serve https://coflnet.com/cancel-contract/confirm. They use
+the app's CORS (coflnet.com and www.coflnet.com are allowed), answer
+`Cache-Control: no-store`, accept at most 4 KiB, and answer 404
+`{"error":"not_found"}` for unknown, expired and malformed tokens alike.
+Viewing works until the token expires, also after a decision; confirm and
+reject are single use (409 `already_decided`). Responses contain no account
+ids, emails or subscription ids. Requests are limited in memory per replica
+(429 `rate_limited`): 60 per minute per token, and a shared budget of 600
+per minute for unknown, expired and malformed tokens. While that budget is
+used up, tokens not resolved within the last hour are refused without a
+database lookup; a token resolved recently keeps working, so a flood of
+random tokens does not lock out a customer who already opened the page. A
+valid token first used during such a flood gets 429 until the minute window
+resets. Behind the ingress all requests share one peer address, and the
+256-bit tokens cannot be guessed, so the limits only protect the database.
+
+#### network scope
+
+Feedback calls only SkyIndexer `GET /User/{email}`, Payments
+`GET /api/Subscription/u/{userId}` and
+`DELETE /api/Subscription/cancel/{subscriptionId}`, and (when configured)
+BazaarPro-API `POST /internal/v1/payment-accounts`. The generated clients
+(`clients/`) contain only these operations and fields; that is the
+code-level restriction. Restricting paths at the network layer is not
+possible today: Cilium L7 HTTP rules are blocked by a Kyverno guardrail.
+
+### PAYMENTS_BASE_URL
+
+Base URL of the Payments service, e.g.
+`http://sky-payments.payment.svc.cluster.local:8000`.
+
+### SKY_INDEXER_BASE_URL
+
+Base URL of SkyIndexer, e.g. `http://sky-indexer.sky.svc.cluster.local:8000`.
+
+### BAZAARPRO_INTERNAL_URL / BAZAARPRO_INTERNAL_TOKEN
+
+Optional. Base URL of BazaarPro-API's internal listener, e.g.
+`http://skyblock-bz-skyblock-bz-bazaarproapi-internal.skyblock-bz.svc.cluster.local:3002`.
+When set, BazaarPro accounts are resolved through its internal endpoint
+(see contract sources); when unset, the login email is guessed as Payments
+user id and linked Coflnet accounts with another email are missed. A set but
+invalid URL keeps automatic cancellation processing off (logged at startup).
+`BAZAARPRO_INTERNAL_TOKEN` is sent as `Authorization: Bearer <token>` when
+set; it must match BazaarPro-API's `INTERNAL_API_TOKEN`.
+
+Automatic cancellation processing runs only when both URLs, SMTP and
+`LEGAL_ACTION_INBOX` are configured. Otherwise the service logs that it is
+off at startup and the jobs stay queued until it is enabled. Unfinished jobs
+are not dropped, but the retention purge deletes a job together with its
+expired declaration (at least six years after receipt).
+
+### LEGAL_CONFIRM_BASE_URL
+
+Origin of the confirmation page in the link, default `https://coflnet.com`.
+
+### regenerating the Payments, SkyIndexer and BazaarPro clients
+
+`clients/payments`, `clients/indexer` and `clients/bazaarpro` are generated with a pinned
+oapi-codegen from the committed `openapi.subset.json` files, which contain
+only the operations and fields used here. Run `clients/generate.sh` to
+regenerate. To refresh the subsets, pass full swagger.json files:
+`clients/generate.sh payments-swagger.json indexer-swagger.json`. The script
+header describes how each service's CI produces them with the Swashbuckle CLI
+(the Payments subset was taken from the deployed spec, the SkyIndexer subset
+from a Release build of `origin/main`; `checkoutCountry`, `checkoutRegion`
+and `product.slug` were added from the Payments models of `origin/main`).
+`clients/bazaarpro/openapi.subset.yaml` is a copy of BazaarPro-API's
+hand-written `docs/internal-api.openapi.yaml` (only Feedback's operation);
+refresh it with `clients/generate.sh "" "" internal-api.openapi.yaml`.
+
 ### retention policy required before production
 
 The configured period and backup-erasure schedule must remain documented in
 the controller's retention register. Pending receipts and records under legal
 hold are not automatically purged. The legal inbox must have an owned review
 workflow and monitoring; delivery to that mailbox is the hand-off, not proof
-that the requested contract action was completed.
+that the requested contract action was completed (except for contracts the
+result mail of automatic cancellation processing reports as cancelled).
 
 
 ## example
