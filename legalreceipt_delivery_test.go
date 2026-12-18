@@ -445,7 +445,7 @@ func TestEmailBodyUsesOnlyCRLFLineEndings(t *testing.T) {
 		mail.Address{Address: testInbox},
 		action,
 	)
-	if !strings.Contains(message, "a\r\nb\r\nc") {
+	if !strings.Contains(message, "a\r\n  | b\r\n  | c") {
 		t.Fatalf("line breaks not normalised: %q", message)
 	}
 	stripped := strings.ReplaceAll(message, "\r\n", "")

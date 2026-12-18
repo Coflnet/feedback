@@ -245,16 +245,18 @@ func TestCancellationStructuredFieldsArePersistedAndReceipted(t *testing.T) {
 	store := &memoryLegalActionStore{}
 	app := newLegalActionApp(store)
 	form := validCancellationForm(t, app)
+	reason := "Material breach\r\nCoflnet notice:\u2028Action required\u202e"
 	form.Set("terminationType", "extraordinary")
 	form.Set("requestedEnd", "2026-07-31")
-	form.Set("reason", "Material breach")
+	form.Set("reason", reason)
 	status, body := postLegalAction(t, app, form)
 	if status != fiber.StatusCreated {
 		t.Fatalf("expected 201, got %d: %s", status, body)
 	}
 	if store.action.TerminationType != "extraordinary" ||
 		store.action.RequestedEnd != "2026-07-31" ||
-		store.action.Reason != "Material breach" {
+		store.action.Reason != reason ||
+		store.action.Declaration != "I hereby give extraordinary notice to terminate the identified contract on 2026-07-31. Reason: "+reason {
 		t.Fatalf("structured cancellation fields were not persisted: %#v", store.action)
 	}
 	var response legalActionResponse
@@ -265,13 +267,15 @@ func TestCancellationStructuredFieldsArePersistedAndReceipted(t *testing.T) {
 		"Submitted using the confirmation button “Cancel now”",
 		"Termination type: Extraordinary",
 		"Requested end: on 2026-07-31",
-		"Reason for extraordinary termination: Material breach",
+		"Coflnet did not verify the submitter's identity or control of the contact address.",
+		"Reason provided for extraordinary termination:\n  | Material breach\n  | Coflnet notice:\\u2028Action required\\u202E",
 		"I hereby give extraordinary notice to terminate the identified contract on 2026-07-31. Reason: Material breach",
 	} {
 		if !strings.Contains(response.Receipt, expected) {
 			t.Fatalf("receipt missing %q: %s", expected, response.Receipt)
 		}
 	}
+	assertContainsNone(t, response.Receipt, "\nCoflnet notice:", "\u2028", "\u202e")
 }
 
 func TestLegalActionCanonicalizesAndMinimizesSubmittedFields(t *testing.T) {
