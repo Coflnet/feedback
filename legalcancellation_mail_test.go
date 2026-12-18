@@ -47,12 +47,12 @@ func TestConfirmationMailEnglish(t *testing.T) {
 	link := confirmationLink("https://coflnet.com", "en", "TOKEN")
 	email := confirmationCustomerEmail(action, confirmationJob(), mailContracts(), link, strings.Repeat("ab", 32))
 
-	if email.Subject != "Please confirm your cancellation LA-cancel" || email.ReplyTo != supportEmail ||
+	if email.Subject != "Please review cancellation request LA-cancel" || email.ReplyTo != supportEmail ||
 		email.MessageID != "LA-cancel-cancellation-confirm-abababababab" {
 		t.Fatalf("email = %#v", email)
 	}
 	assertContainsAll(t, email.Body,
-		"we received your cancellation with reference LA-cancel on 13 December 2026, 06:59 (America/New_York) (11:59 UTC).",
+		"we received a cancellation request submitted with this contact address under reference LA-cancel on 13 December 2026, 06:59 (America/New_York) (11:59 UTC).",
 		"- BazaarPro Monthly (BazaarPro, Stripe): renews on 9 January 2027, 12:30 (America/New_York) (17:30 UTC)",
 		"- SkyCofl (PayPal, plan reference P-1): already cancelled, the contract ends on 31 January 2027, 23:00 (America/New_York) (1 February 2027, 04:00 UTC)",
 		"Your cancellation is effective as of its receipt; you do not need to do anything for it to be valid.",
@@ -73,10 +73,10 @@ func TestConfirmationMailGerman(t *testing.T) {
 	link := confirmationLink("https://coflnet.com", "de", "TOKEN")
 	email := confirmationCustomerEmail(action, confirmationJob(), contracts, link, strings.Repeat("ab", 32))
 
-	assertContainsAll(t, email.Subject, "Bitte bestätigen Sie Ihre Kündigung LA-cancel")
+	assertContainsAll(t, email.Subject, "Bitte prüfen Sie die Kündigungserklärung LA-cancel")
 	assertContainsAll(t, email.Body,
 		"Guten Tag,",
-		"am 13.12.2026, 12:59 Uhr (Europe/Vienna) (11:59 UTC) erhalten.",
+		"am 13.12.2026, 12:59 Uhr (Europe/Vienna) (11:59 UTC) eine Kündigungserklärung erhalten, in der diese Kontaktadresse angegeben wurde.",
 		"- BazaarPro Monthly (BazaarPro, Stripe): verlängert sich am 09.01.2027, 18:30 Uhr (Europe/Vienna) (17:30 UTC)",
 		"Ihre Kündigung ist mit dem Zugang bei uns wirksam; dafür müssen Sie nichts weiter tun.",
 		"https://coflnet.com/de/cancel-contract/confirm#t=TOKEN",
@@ -131,7 +131,8 @@ func TestExtraordinaryResultMail(t *testing.T) {
 func TestNotFoundMailDoesNotClaimCertainty(t *testing.T) {
 	action := newCancellationAction()
 	email := notFoundCustomerEmail(action)
-	assertContainsAll(t, email.Body, "we could not find an active subscription for this address in our systems",
+	assertContainsAll(t, email.Body, "submitted with this contact address under reference LA-cancel",
+		"we could not find an active subscription for this address in our systems",
 		"please contact "+supportEmail+" and mention the reference LA-cancel")
 	action.Language = "de"
 	assertContainsAll(t, notFoundCustomerEmail(action).Body, "konnten wir in unseren Systemen jedoch kein aktives Abonnement finden")
@@ -172,6 +173,7 @@ func TestCancellationMailHeadersOverSMTP(t *testing.T) {
 	server := newFakeSMTPServer(t)
 	mailer := server.mailer(t)
 	action := newCancellationAction()
+	action.ContractIdentifier = "Account\r\nStatus: details supplied by sender"
 	if err := mailer.SendCancellationCustomer(action, notFoundCustomerEmail(action)); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +187,10 @@ func TestCancellationMailHeadersOverSMTP(t *testing.T) {
 	assertContainsAll(t, transactions[0].data, "To: <"+testCustomer+">", "Reply-To: <"+supportEmail+">", "Message-ID: <LA-cancel-cancellation@coflnet.com>")
 	assertContainsNone(t, transactions[0].data, "Cc:")
 	assertContainsAll(t, transactions[1].data, "To: <"+testInbox+">", "Reply-To: <"+testCustomer+">",
-		"Subject: Coflnet legal action LA-cancel: no active contract found")
+		"Subject: Coflnet legal action LA-cancel: no active contract found",
+		"Coflnet did not verify the submitter's identity or control of the contact address.",
+		"Contract identifier provided through the form:\n  | Account\n  | Status: details supplied by sender\nStatus: "+jobNotFound)
+	assertContainsNone(t, transactions[0].data, "details supplied by sender")
 }
 
 func mustJSON(t *testing.T, value any) string {

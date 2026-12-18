@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -278,6 +279,26 @@ func (a *LegalAction) canonicalDeclaration() string {
 	return declaration
 }
 
+// submittedLegalText marks every line of form text and makes invisible controls
+// visible without changing the stored declaration.
+func submittedLegalText(label, value string) string {
+	value = strings.ReplaceAll(value, "\r\n", "\n")
+	value = strings.ReplaceAll(value, "\r", "\n")
+	var text strings.Builder
+	text.WriteString(label + ":\n  | ")
+	for _, r := range value {
+		switch {
+		case r == '\n':
+			text.WriteString("\n  | ")
+		case unicode.IsControl(r), unicode.Is(unicode.Bidi_Control, r), r == '\u2028', r == '\u2029':
+			fmt.Fprintf(&text, "\\u%04X", r)
+		default:
+			text.WriteRune(r)
+		}
+	}
+	return text.String()
+}
+
 func (a *LegalAction) receipt() string {
 	receivedAt := a.ReceivedAt.Format(time.RFC3339Nano)
 	if a.Language == "de" {
@@ -293,18 +314,21 @@ func (a *LegalAction) receipt() string {
 			"Abgabe über die Bestätigungsschaltfläche „" + button + "“: " + receivedAt,
 			"Zugang bei Coflnet: " + receivedAt,
 			"Art: " + action,
+			"",
+			"Bei der Übermittlung wurden weder die Identität der absendenden Person noch der Zugriff auf die angegebene Kontaktadresse geprüft.",
+			"Mit | gekennzeichnete Zeilen geben Inhalte der Formularübermittlung wieder.",
 		}
 		if a.Name != "" {
-			lines = append(lines, "Name: "+a.Name)
+			lines = append(lines, submittedLegalText("Angegebener Name", a.Name))
 		}
 		if a.Email != "" {
-			lines = append(lines, "Elektronische Kontaktadresse: "+a.Email)
+			lines = append(lines, submittedLegalText("Angegebene elektronische Kontaktadresse", a.Email))
 		}
 		if a.ContractIdentifier != "" {
-			lines = append(lines, "Vertrag: "+a.ContractIdentifier)
+			lines = append(lines, submittedLegalText("Angegebener Vertrag", a.ContractIdentifier))
 		}
 		if a.Scope != "" {
-			lines = append(lines, "Betroffener Vertragsteil: "+a.Scope)
+			lines = append(lines, submittedLegalText("Angegebener Vertragsteil", a.Scope))
 		}
 		if a.Action == "cancellation" {
 			terminationType := "ordentlich"
@@ -316,10 +340,10 @@ func (a *LegalAction) receipt() string {
 				"Gewünschter Beendigungszeitpunkt: "+a.requestedEndText(),
 			)
 			if a.TerminationType == "extraordinary" && a.Reason != "" {
-				lines = append(lines, "Grund der außerordentlichen Kündigung: "+a.Reason)
+				lines = append(lines, submittedLegalText("Angegebener Grund der außerordentlichen Kündigung", a.Reason))
 			}
 		}
-		return strings.Join(append(lines, "Erklärung: "+a.Declaration), "\n")
+		return strings.Join(append(lines, submittedLegalText("Übermittelte Erklärung", a.Declaration)), "\n")
 	}
 	action := "Withdrawal"
 	button := "Confirm withdrawal"
@@ -333,18 +357,21 @@ func (a *LegalAction) receipt() string {
 		"Submitted using the confirmation button “" + button + "”: " + receivedAt,
 		"Received by Coflnet: " + receivedAt,
 		"Action: " + action,
+		"",
+		"At submission, Coflnet did not verify the submitter's identity or control of the contact address.",
+		"Lines marked with | reproduce content from the form submission.",
 	}
 	if a.Name != "" {
-		lines = append(lines, "Name: "+a.Name)
+		lines = append(lines, submittedLegalText("Name provided", a.Name))
 	}
 	if a.Email != "" {
-		lines = append(lines, "Electronic contact address: "+a.Email)
+		lines = append(lines, submittedLegalText("Electronic contact address provided", a.Email))
 	}
 	if a.ContractIdentifier != "" {
-		lines = append(lines, "Contract: "+a.ContractIdentifier)
+		lines = append(lines, submittedLegalText("Contract provided", a.ContractIdentifier))
 	}
 	if a.Scope != "" {
-		lines = append(lines, "Part of the contract concerned: "+a.Scope)
+		lines = append(lines, submittedLegalText("Part of the contract specified", a.Scope))
 	}
 	if a.Action == "cancellation" {
 		terminationType := "Ordinary"
@@ -356,8 +383,8 @@ func (a *LegalAction) receipt() string {
 			"Requested end: "+a.requestedEndText(),
 		)
 		if a.TerminationType == "extraordinary" && a.Reason != "" {
-			lines = append(lines, "Reason for extraordinary termination: "+a.Reason)
+			lines = append(lines, submittedLegalText("Reason provided for extraordinary termination", a.Reason))
 		}
 	}
-	return strings.Join(append(lines, "Declaration: "+a.Declaration), "\n")
+	return strings.Join(append(lines, submittedLegalText("Declaration submitted", a.Declaration)), "\n")
 }
