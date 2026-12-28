@@ -57,6 +57,15 @@ const (
 	receiptLease     = 2 * time.Minute
 	receiptPoll      = 5 * time.Second
 	receiptPurgePoll = 24 * time.Hour
+	// outboxDrainLimit bounds the jobs one poll of a mail worker handles.
+	outboxDrainLimit = 50
+)
+
+// An address receives at most receiptsPerAddress receipts per window; later
+// ones are postponed, so the form cannot be used to flood a mailbox.
+const (
+	receiptsPerAddress    = 5
+	receiptThrottleWindow = 24 * time.Hour
 )
 
 type LegalReceiptOutbox struct {
@@ -80,6 +89,9 @@ type LegalReceiptOutboxStore interface {
 	MarkLegalStaffCopySent(uint64, time.Time) error
 	MarkLegalReceiptSent(uint64, time.Time) error
 	RetryLegalReceipt(uint64, time.Time) error
+	// CountReceiptsSentSince counts delivered receipts to the mailbox of an
+	// address, ignoring case and a "+tag".
+	CountReceiptsSentSince(email string, since time.Time) (int64, error)
 	PurgeExpiredLegalActions(time.Time) (int64, error)
 }
 
@@ -369,21 +381,40 @@ func (w *LegalReceiptWorker) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-receiptTicker.C:
-			w.ProcessOnce(now.UTC())
+		case <-receiptTicker.C:
+			// The ticker buffers a tick during a long drain; its time would
+			// already have used up the lease.
+			w.ProcessOnce(time.Now().UTC())
 		}
 	}
 }
 
+// ProcessOnce handles due jobs until none is left or the tick's limit is hit.
 func (w *LegalReceiptWorker) ProcessOnce(now time.Time) {
+	drainOutbox(now, w.processNext)
+}
+
+// drainOutbox calls next with the current time, so that every claim gets a
+// full lease, until it reports that nothing was claimed.
+func drainOutbox(now time.Time, next func(time.Time) bool) {
+	started := time.Now()
+	for range outboxDrainLimit {
+		if !next(now.Add(time.Since(started))) {
+			return
+		}
+	}
+}
+
+func (w *LegalReceiptWorker) processNext(now time.Time) bool {
 	jobs, err := w.store.ClaimLegalReceiptOutbox(now, receiptLease, receiptBatchSize)
 	if err != nil {
 		slog.Error("claiming legal receipt outbox failed")
-		return
+		return false
 	}
 	for _, job := range jobs {
 		w.processJob(now, job)
 	}
+	return len(jobs) > 0
 }
 
 // processJob delivers the staff copy first, then the customer receipt. A
@@ -399,6 +430,10 @@ func (w *LegalReceiptWorker) processJob(now time.Time, job LegalReceiptOutbox) {
 		w.scheduleRetry(now, job)
 		return
 	}
+	if w.receiptThrottled(now, job, action) {
+		w.scheduleRetry(now, job)
+		return
+	}
 	if err := w.mailer.SendReceipt(action); err != nil {
 		w.recordFailure(job, copyReceipt, err)
 		w.scheduleRetry(now, job)
@@ -407,6 +442,21 @@ func (w *LegalReceiptWorker) processJob(now time.Time, job LegalReceiptOutbox) {
 	if err := w.store.MarkLegalReceiptSent(job.ID, time.Now().UTC()); err != nil {
 		slog.Error("marking legal receipt sent failed", "outbox_id", job.ID)
 	}
+}
+
+// receiptThrottled reports whether the address already got its share of
+// receipts. A failing count sends the receipt anyway.
+func (w *LegalReceiptWorker) receiptThrottled(now time.Time, job LegalReceiptOutbox, action *LegalAction) bool {
+	sent, err := w.store.CountReceiptsSentSince(action.Email, now.Add(-receiptThrottleWindow))
+	if err != nil {
+		slog.Error("counting sent legal receipts failed", "outbox_id", job.ID)
+		return false
+	}
+	if sent < receiptsPerAddress {
+		return false
+	}
+	slog.Info("legal receipt postponed: address limit reached", "outbox_id", job.ID)
+	return true
 }
 
 func (w *LegalReceiptWorker) deliverStaffCopy(job LegalReceiptOutbox, action *LegalAction) bool {

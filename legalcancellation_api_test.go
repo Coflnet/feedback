@@ -236,24 +236,27 @@ func TestConfirmationResponsesAllowTheLandingPageOrigin(t *testing.T) {
 	}
 }
 
-func TestFloodOfUnknownTokensDoesNotLockOutAValidToken(t *testing.T) {
+// viewAs calls /view as the client behind the given Cloudflare address.
+func viewAs(t *testing.T, handler *cancellationConfirmationHandler, client, token string) int {
+	t.Helper()
+	response := sendConfirmation(t, handler, http.MethodPost, "/view", tokenBody(token), map[string]string{"CF-Connecting-IP": client})
+	return response.StatusCode
+}
+
+func TestFloodOfUnknownTokensFromOneClientDoesNotLockOutAnother(t *testing.T) {
 	h := awaitingHarness(t)
-	valid := tokenBody(h.token(t))
-	if status, _ := callConfirmation(t, h.handler, "/view", valid); status != 200 {
-		t.Fatal("valid token refused")
-	}
 	limited := 0
-	for request := 0; request < confirmationMissesTotal+50; request++ {
+	for request := 0; request < confirmationMissesPerClient+50; request++ {
 		random, _, _ := newConfirmationToken()
-		if status, _ := callConfirmation(t, h.handler, "/view", tokenBody(random)); status == 429 {
+		if viewAs(t, h.handler, "203.0.113.7", random) == 429 {
 			limited++
 		}
 	}
 	if limited != 50 {
 		t.Fatalf("%d unknown tokens were limited, want 50", limited)
 	}
-	if status, body := callConfirmation(t, h.handler, "/view", valid); status != 200 {
-		t.Fatalf("valid token locked out by unknown ones: %d %s", status, body)
+	if status := viewAs(t, h.handler, "198.51.100.2", h.token(t)); status != 200 {
+		t.Fatalf("a token never opened before was locked out by another client: %d", status)
 	}
 }
 

@@ -155,28 +155,38 @@ func (w *ContactEmailWorker) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-ticker.C:
-			w.ProcessOnce(now.UTC())
+		case <-ticker.C:
+			w.ProcessOnce(time.Now().UTC())
 		}
 	}
 }
 
+// ProcessOnce handles due jobs until none is left or the tick's limit is hit.
 func (w *ContactEmailWorker) ProcessOnce(now time.Time) {
+	drainOutbox(now, w.processNext)
+}
+
+func (w *ContactEmailWorker) processNext(now time.Time) bool {
 	jobs, err := w.store.ClaimContactEmailOutbox(now, contactEmailLease, contactEmailBatchSize)
 	if err != nil {
 		slog.Error("claiming contact form email outbox failed")
-		return
+		return false
 	}
 	for _, job := range jobs {
-		if err := w.mailer.SendContact(&job); err == nil {
-			if err := w.store.CompleteContactEmail(job.ID); err != nil {
-				slog.Error("completing contact form email failed", "outbox_id", job.ID)
-			}
-			continue
+		w.processJob(now, job)
+	}
+	return len(jobs) > 0
+}
+
+func (w *ContactEmailWorker) processJob(now time.Time, job ContactEmailOutbox) {
+	if err := w.mailer.SendContact(&job); err == nil {
+		if err := w.store.CompleteContactEmail(job.ID); err != nil {
+			slog.Error("completing contact form email failed", "outbox_id", job.ID)
 		}
-		next := now.Add(receiptRetryDelay(job.AttemptCount))
-		if err := w.store.RetryContactEmail(job.ID, next); err != nil {
-			slog.Error("scheduling contact form email retry failed", "outbox_id", job.ID)
-		}
+		return
+	}
+	next := now.Add(receiptRetryDelay(job.AttemptCount))
+	if err := w.store.RetryContactEmail(job.ID, next); err != nil {
+		slog.Error("scheduling contact form email retry failed", "outbox_id", job.ID)
 	}
 }

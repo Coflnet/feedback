@@ -29,6 +29,13 @@ type fakeSource struct {
 	// cancelThenFail applies the cancel and still returns the error, like a
 	// response lost after Payments cancelled.
 	cancelThenFail bool
+	// paymentIDs by contract external id; onPaymentIDs runs before the answer.
+	paymentIDs     map[string][]string
+	paymentIDsErr  error
+	paymentIDCalls int
+	onPaymentIDs   func()
+	// onCancel runs before the cancel takes effect.
+	onCancel func()
 }
 
 func newFakeSource(contracts ...Contract) *fakeSource {
@@ -60,6 +67,9 @@ func (s *fakeSource) Refresh(_ context.Context, contract Contract) (Contract, bo
 }
 
 func (s *fakeSource) Cancel(_ context.Context, contract Contract) error {
+	if s.onCancel != nil {
+		s.onCancel()
+	}
 	s.cancelCalls = append(s.cancelCalls, contract.Account+"/"+contract.ExternalID)
 	err := s.cancelErrs[contract.ExternalID]
 	if err != nil && !s.cancelThenFail {
@@ -78,6 +88,14 @@ func (s *fakeSource) Cancel(_ context.Context, contract Contract) error {
 	return err
 }
 
+func (s *fakeSource) PaymentIDs(_ context.Context, contract Contract) ([]string, error) {
+	s.paymentIDCalls++
+	if s.onPaymentIDs != nil {
+		s.onPaymentIDs()
+	}
+	return s.paymentIDs[contract.ExternalID], s.paymentIDsErr
+}
+
 func renewingContract(externalID, provider string) Contract {
 	renewsAt := cancellationNow.Add(20 * 24 * time.Hour)
 	return Contract{
@@ -94,18 +112,29 @@ type memoryCancellationStore struct {
 	action      *LegalAction
 	job         LegalCancellationJob
 	receiptSent bool
+	receiptErr  error
+	progressErr error
 	schedules   int
 	mailMarks   map[string]int
 	// onLoad runs before LoadLegalCancellationJob, e.g. to decide meanwhile.
 	onLoad func()
 	// beforeDecide runs before DecideLegalCancellation.
 	beforeDecide func()
+	// queuedSince is what QueueMissingWithdrawals was called with.
+	queuedSince time.Time
+	queueErr    error
+	recheckErr  error
+	rechecks    int
 }
 
 func newCancellationStore(action *LegalAction) *memoryCancellationStore {
+	status := jobPending
+	if isWithdrawal(action) {
+		status = jobWithdrawalPending
+	}
 	return &memoryCancellationStore{
 		action: action,
-		job: LegalCancellationJob{ID: 7, LegalActionReference: action.Reference, Status: jobPending,
+		job: LegalCancellationJob{ID: 7, LegalActionReference: action.Reference, Status: status,
 			CreatedAt: action.ReceivedAt, NextAttemptAt: action.ReceivedAt},
 		receiptSent: true,
 		mailMarks:   map[string]int{},
@@ -116,7 +145,7 @@ func (s *memoryCancellationStore) ClaimLegalCancellationJobs(now time.Time, leas
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	job := &s.job
-	if job.FinishedAt != nil || !s.receiptSent || now.Before(job.NextAttemptAt) || (job.LockedUntil != nil && !job.LockedUntil.Before(now)) {
+	if job.FinishedAt != nil || now.Before(job.NextAttemptAt) || (job.LockedUntil != nil && !job.LockedUntil.Before(now)) {
 		return nil, nil
 	}
 	lockedUntil := now.Add(lease)
@@ -142,7 +171,8 @@ func (s *memoryCancellationStore) LoadLegalCancellationJob(uint64) (*LegalCancel
 func (s *memoryCancellationStore) TransitionLegalCancellation(_ uint64, from string, change cancellationChange) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.job.Status != from || s.job.FinishedAt != nil {
+	handedOver := change.Selected != "" && s.job.StaffFallbackSentAt != nil
+	if s.job.Status != from || s.job.FinishedAt != nil || handedOver {
 		return false, nil
 	}
 	applyChange(&s.job, change)
@@ -155,9 +185,13 @@ func (s *memoryCancellationStore) TransitionLegalCancellation(_ uint64, from str
 func (s *memoryCancellationStore) SaveLegalCancellationProgress(_ uint64, status, result string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.job.Status == status && s.job.CompletedAt == nil {
-		s.job.Result = result
+	if s.progressErr != nil {
+		return s.progressErr
 	}
+	if s.job.Status != status || s.job.CompletedAt != nil {
+		return errJobMoved
+	}
+	s.job.Result = result
 	return nil
 }
 
@@ -208,6 +242,30 @@ func (s *memoryCancellationStore) ScheduleLegalCancellation(_ uint64, status str
 	}
 	s.job.LockedUntil = nil
 	return nil
+}
+
+func (s *memoryCancellationStore) LegalReceiptSent(string) (bool, error) {
+	return s.receiptSent, s.receiptErr
+}
+
+func (s *memoryCancellationStore) QueueMissingWithdrawals(receivedSince, due time.Time) (int64, error) {
+	s.queuedSince = receivedSince
+	return 0, s.queueErr
+}
+
+func (s *memoryCancellationStore) RecheckAwaitingCancellations(due time.Time) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rechecks++
+	if s.recheckErr != nil {
+		return 0, s.recheckErr
+	}
+	job := &s.job
+	if job.Status != jobAwaitingConfirmation || job.CustomerNoticeSentAt == nil || job.StaffFallbackSentAt != nil || !job.NextAttemptAt.After(due) {
+		return 0, nil
+	}
+	job.NextAttemptAt = due
+	return 1, nil
 }
 
 func (s *memoryCancellationStore) FindLegalCancellationByToken(hash string, now time.Time) (*LegalCancellationJob, error) {
@@ -724,14 +782,42 @@ func TestExtraordinaryCancellationCancelsAtPeriodEndAndFlagsReview(t *testing.T)
 	assertContainsAll(t, h.mailer.staff[1].Body, "ACTION REQUIRED: the customer declared an extraordinary termination")
 }
 
-func TestCancellationWaitsForReceipt(t *testing.T) {
-	h := newCancellationHarness(newCancellationAction(), newFakeSource(renewingContract("sub_1", "stripe")))
+func TestUnprovenCancellationWaitsForReceipt(t *testing.T) {
+	for name, source := range map[string]*fakeSource{
+		"contract found": newFakeSource(renewingContract("sub_1", "stripe")),
+		"none found":     newFakeSource(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCancellationHarness(newCancellationAction(), source)
+			h.store.receiptErr = errors.New("database down")
+			h.runAt(cancellationNow)
+			h.store.receiptErr, h.store.receiptSent = nil, false
+			h.runAt(h.store.snapshot().NextAttemptAt)
+
+			job := h.store.snapshot()
+			if job.Status != jobPending || job.LockedUntil != nil || len(h.mailer.order) != 0 {
+				t.Fatalf("job=%#v mails=%v", job, h.mailer.order)
+			}
+			h.store.receiptSent = true
+			h.runAt(job.NextAttemptAt)
+			if len(h.mailer.customer) != 1 {
+				t.Fatalf("mails = %v", h.mailer.order)
+			}
+		})
+	}
+}
+
+func TestLookupErrorsWhileTheReceiptIsUnsentNeverGoToStaff(t *testing.T) {
+	source := newFakeSource()
+	source.findErr = &upstreamStatusError{service: "indexer", status: 502}
+	h := newCancellationHarness(newCancellationAction(), source)
 	h.store.receiptSent = false
+	h.store.job.AttemptCount = cancellationMaxAttempts
 
 	h.runAt(cancellationNow)
 
-	if len(h.source.finds) != 0 || len(h.mailer.order) != 0 {
-		t.Fatal("job ran before the receipt was delivered")
+	if job := h.store.snapshot(); job.Status != jobPending || !job.NextAttemptAt.After(cancellationNow) || len(h.mailer.order) != 0 {
+		t.Fatalf("job=%#v mails=%v", job, h.mailer.order)
 	}
 }
 

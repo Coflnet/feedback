@@ -25,6 +25,12 @@ type Product struct {
 	Title *string `json:"title,omitempty"`
 }
 
+// SubscriptionInvoice defines model for SubscriptionInvoice.
+type SubscriptionInvoice struct {
+	// Id The invoice ID
+	Id *string `json:"id,omitempty"`
+}
+
 // UserSubscription defines model for UserSubscription.
 type UserSubscription struct {
 	// CanResume Whether a cancelled subscription can be resumed with its provider (response only)
@@ -55,6 +61,12 @@ type UserSubscription struct {
 
 // CancelSubscriptionParams defines parameters for CancelSubscription.
 type CancelSubscriptionParams struct {
+	UserId *string `form:"userId,omitempty" json:"userId,omitempty"`
+}
+
+// GetSubscriptionInvoicesParams defines parameters for GetSubscriptionInvoices.
+type GetSubscriptionInvoicesParams struct {
+	// UserId The user ID
 	UserId *string `form:"userId,omitempty" json:"userId,omitempty"`
 }
 
@@ -137,6 +149,11 @@ type ClientInterface interface {
 
 	// GetUserSubscriptions performs a GET /api/Subscription/u/{userId} (the `GetUserSubscriptions` operationId) request.
 	GetUserSubscriptions(ctx context.Context, userId string, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetSubscriptionInvoices Get all invoices for a subscription
+	//
+	// Corresponds with GET /api/Subscription/{subscriptionId}/invoices (the `GetSubscriptionInvoices` operationId).
+	GetSubscriptionInvoices(ctx context.Context, subscriptionId string, params *GetSubscriptionInvoicesParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 }
 
 // CancelSubscription performs a DELETE /api/Subscription/cancel/{subscriptionId} (the `CancelSubscription` operationId) request.
@@ -155,6 +172,21 @@ func (c *Client) CancelSubscription(ctx context.Context, subscriptionId string, 
 // GetUserSubscriptions performs a GET /api/Subscription/u/{userId} (the `GetUserSubscriptions` operationId) request.
 func (c *Client) GetUserSubscriptions(ctx context.Context, userId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetUserSubscriptionsRequest(c.Server, userId)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetSubscriptionInvoices Get all invoices for a subscription
+//
+// Corresponds with GET /api/Subscription/{subscriptionId}/invoices (the `GetSubscriptionInvoices` operationId).
+func (c *Client) GetSubscriptionInvoices(ctx context.Context, subscriptionId string, params *GetSubscriptionInvoicesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetSubscriptionInvoicesRequest(c.Server, subscriptionId, params)
 	if err != nil {
 		return nil, err
 	}
@@ -260,6 +292,67 @@ func NewGetUserSubscriptionsRequest(server string, userId string) (*http.Request
 	return req, nil
 }
 
+// NewGetSubscriptionInvoicesRequest constructs an http.Request for the GetSubscriptionInvoices method
+func NewGetSubscriptionInvoicesRequest(server string, subscriptionId string, params *GetSubscriptionInvoicesParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "subscriptionId", subscriptionId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/api/Subscription/%s/invoices", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if params.UserId != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "userId", *params.UserId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 func (c *Client) applyEditors(ctx context.Context, req *http.Request, additionalEditors []RequestEditorFn) error {
 	for _, r := range c.RequestEditors {
 		if err := r(ctx, req); err != nil {
@@ -313,6 +406,13 @@ type ClientWithResponsesInterface interface {
 	//
 	// Returns a wrapper object for the known response body format(s).
 	GetUserSubscriptionsWithResponse(ctx context.Context, userId string, reqEditors ...RequestEditorFn) (*GetUserSubscriptionsResponse, error)
+
+	// GetSubscriptionInvoicesWithResponse Get all invoices for a subscription
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /api/Subscription/{subscriptionId}/invoices (the `GetSubscriptionInvoices` operationId).
+	GetSubscriptionInvoicesWithResponse(ctx context.Context, subscriptionId string, params *GetSubscriptionInvoicesParams, reqEditors ...RequestEditorFn) (*GetSubscriptionInvoicesResponse, error)
 }
 
 type CancelSubscriptionResponse struct {
@@ -390,6 +490,47 @@ func (r GetUserSubscriptionsResponse) ContentType() string {
 	return ""
 }
 
+type GetSubscriptionInvoicesResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *[]SubscriptionInvoice
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetSubscriptionInvoicesResponse) GetJSON200() *[]SubscriptionInvoice {
+	return r.JSON200
+}
+
+// GetBody returns the raw response body bytes
+func (r GetSubscriptionInvoicesResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetSubscriptionInvoicesResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetSubscriptionInvoicesResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetSubscriptionInvoicesResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 // CancelSubscriptionWithResponse performs a DELETE /api/Subscription/cancel/{subscriptionId} (the `CancelSubscription` operationId) request.
 //
 // Returns a wrapper object for the known response body format(s).
@@ -410,6 +551,19 @@ func (c *ClientWithResponses) GetUserSubscriptionsWithResponse(ctx context.Conte
 		return nil, err
 	}
 	return ParseGetUserSubscriptionsResponse(rsp)
+}
+
+// GetSubscriptionInvoicesWithResponse Get all invoices for a subscription
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /api/Subscription/{subscriptionId}/invoices (the `GetSubscriptionInvoices` operationId).
+func (c *ClientWithResponses) GetSubscriptionInvoicesWithResponse(ctx context.Context, subscriptionId string, params *GetSubscriptionInvoicesParams, reqEditors ...RequestEditorFn) (*GetSubscriptionInvoicesResponse, error) {
+	rsp, err := c.GetSubscriptionInvoices(ctx, subscriptionId, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetSubscriptionInvoicesResponse(rsp)
 }
 
 // ParseCancelSubscriptionResponse parses an HTTP response from a CancelSubscriptionWithResponse call
@@ -444,6 +598,32 @@ func ParseGetUserSubscriptionsResponse(rsp *http.Response) (*GetUserSubscription
 	switch {
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
 		var dest []UserSubscription
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGetSubscriptionInvoicesResponse parses an HTTP response from a GetSubscriptionInvoicesWithResponse call
+func ParseGetSubscriptionInvoicesResponse(rsp *http.Response) (*GetSubscriptionInvoicesResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetSubscriptionInvoicesResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest []SubscriptionInvoice
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}

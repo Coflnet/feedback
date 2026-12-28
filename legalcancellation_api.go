@@ -15,11 +15,10 @@ const (
 	maxSelectedContracts  = 50
 	// The page polls view every few seconds while a confirmation is processed.
 	confirmationRequestsPerToken = 60
-	// confirmationMissesTotal caps requests with unknown, expired or
-	// malformed tokens; tokens that resolved recently are still served.
-	confirmationMissesTotal = 600
-	confirmationRateWindow  = time.Minute
-	recentTokenTTL          = time.Hour
+	// confirmationMissesPerClient caps one client's requests with unknown,
+	// expired or malformed tokens.
+	confirmationMissesPerClient = 600
+	confirmationRateWindow      = time.Minute
 )
 
 // CancellationConfirmationStore is what the public confirmation endpoints
@@ -39,7 +38,6 @@ type cancellationConfirmationHandler struct {
 	now      func() time.Time
 	misses   *windowLimiter
 	perToken *windowLimiter
-	recent   *recentTokens
 }
 
 type confirmationRequest struct {
@@ -90,9 +88,8 @@ func newCancellationConfirmationHandler(store CancellationConfirmationStore, wak
 		store:    store,
 		wake:     wake,
 		now:      func() time.Time { return time.Now().UTC() },
-		misses:   newWindowLimiter(confirmationMissesTotal, confirmationRateWindow),
+		misses:   newWindowLimiter(confirmationMissesPerClient, confirmationRateWindow),
 		perToken: newWindowLimiter(confirmationRequestsPerToken, confirmationRateWindow),
-		recent:   newRecentTokens(recentTokenTTL),
 	}
 }
 
@@ -103,9 +100,8 @@ func noStore(c *fiber.Ctx) error {
 
 // rateLimit caps the requests per token, so one page (or one leaked link)
 // cannot hammer the database. Requests whose token does not resolve also
-// count against a shared miss budget (see findJob): behind the ingress every
-// request comes from the same peer address, and a flood of guessed tokens
-// (256 random bits, never right) must not lock out valid ones.
+// count against the client's miss budget (see findJob), so one client's
+// guesses cannot lock out another.
 func (h *cancellationConfirmationHandler) rateLimit(c *fiber.Ctx) error {
 	if !h.perToken.allow(tokenRateKey(c), h.now()) {
 		return rateLimited(c)
@@ -163,12 +159,12 @@ func (h *cancellationConfirmationHandler) findJob(c *fiber.Ctx) (confirmationReq
 	if reply != nil {
 		return request, nil, "", reply
 	}
-	now := h.now()
+	now, client := h.now(), clientKey(c)
 	if !wellFormedToken(request.Token) {
-		return request, nil, "", h.miss(now)
+		return request, nil, "", h.miss(client, now)
 	}
 	hash := hashConfirmationToken(request.Token)
-	if !h.recent.known(hash, now) && h.misses.exhausted("all", now) {
+	if h.misses.exhausted(client, now) {
 		return request, nil, "", errReplyRateLimited
 	}
 	job, err := h.store.FindLegalCancellationByToken(hash, now)
@@ -178,15 +174,14 @@ func (h *cancellationConfirmationHandler) findJob(c *fiber.Ctx) (confirmationReq
 		return request, nil, "", errReplyUnavailable
 	}
 	if job == nil || !viewableStatuses[job.Status] {
-		return request, nil, "", h.miss(now)
+		return request, nil, "", h.miss(client, now)
 	}
-	h.recent.remember(hash, now)
 	return request, job, hash, nil
 }
 
-// miss charges the shared miss budget: 404 within it, 429 beyond.
-func (h *cancellationConfirmationHandler) miss(now time.Time) *apiError {
-	if !h.misses.allow("all", now) {
+// miss charges the client's miss budget: 404 within it, 429 beyond.
+func (h *cancellationConfirmationHandler) miss(client string, now time.Time) *apiError {
+	if !h.misses.allow(client, now) {
 		return errReplyRateLimited
 	}
 	return errReplyNotFound

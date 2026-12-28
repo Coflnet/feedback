@@ -1,9 +1,33 @@
 package main
 
 import (
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/gofiber/fiber/v2"
 )
+
+// clientKey identifies the caller of a public endpoint. The pod is only
+// reachable through a gateway fed by Cloudflare, which overwrites
+// CF-Connecting-IP. The header is copied because fiber reuses its buffer.
+func clientKey(c *fiber.Ctx) string {
+	if address := c.Get("CF-Connecting-IP"); address != "" {
+		return networkKey(strings.Clone(address))
+	}
+	return networkKey(c.IP())
+}
+
+// networkKey maps an IPv6 address to its /64, which one client can use up
+// entirely.
+func networkKey(address string) string {
+	parsed, err := netip.ParseAddr(address)
+	if err != nil || parsed.Unmap().Is4() {
+		return address
+	}
+	return netip.PrefixFrom(parsed.WithZone(""), 64).Masked().String()
+}
 
 // windowLimiter allows max requests per key in fixed windows. It is in
 // memory per replica, which is enough to protect the database; fiber's
@@ -46,35 +70,4 @@ func (l *windowLimiter) allow(key string, now time.Time) bool {
 	}
 	l.counts[key]++
 	return true
-}
-
-// recentTokens remembers token hashes that resolved recently, so they are
-// served while unknown tokens exhaust the miss budget. Only real tokens are
-// added, which bounds its size by the active confirmation pages.
-type recentTokens struct {
-	mu     sync.Mutex
-	ttl    time.Duration
-	hashes map[string]time.Time
-}
-
-func newRecentTokens(ttl time.Duration) *recentTokens {
-	return &recentTokens{ttl: ttl, hashes: map[string]time.Time{}}
-}
-
-func (r *recentTokens) remember(hash string, now time.Time) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.hashes[hash] = now.Add(r.ttl)
-	for known, expiresAt := range r.hashes {
-		if !expiresAt.After(now) {
-			delete(r.hashes, known)
-		}
-	}
-}
-
-func (r *recentTokens) known(hash string, now time.Time) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	expiresAt, ok := r.hashes[hash]
-	return ok && expiresAt.After(now)
 }

@@ -52,6 +52,8 @@ type ContractSource interface {
 	Refresh(ctx context.Context, contract Contract) (Contract, bool, error)
 	// Cancel cancels the contract at the end of its current period.
 	Cancel(ctx context.Context, contract Contract) error
+	// PaymentIDs lists the provider's ids of the contract's payments.
+	PaymentIDs(ctx context.Context, contract Contract) ([]string, error)
 }
 
 var errUnknownSource = errors.New("contract source is not configured")
@@ -129,6 +131,14 @@ func (sources ContractSources) Cancel(ctx context.Context, contract Contract) er
 		return err
 	}
 	return source.Cancel(ctx, contract)
+}
+
+func (sources ContractSources) PaymentIDs(ctx context.Context, contract Contract) ([]string, error) {
+	source, err := sources.source(contract.Source)
+	if err != nil {
+		return nil, err
+	}
+	return source.PaymentIDs(ctx, contract)
 }
 
 // ContractSourcesFromEnv builds the configured sources. Automatic

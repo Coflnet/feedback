@@ -10,25 +10,40 @@ import (
 )
 
 // lookup finds the contracts of the submitted address and moves the job to
-// not_found, awaiting_confirmation, or (nothing the owner could select) done.
+// confirmed (the declaration names the contract by a payment id), not_found,
+// awaiting_confirmation, or (nothing the owner could select) done. A
+// withdrawal without such an id goes to staff: nobody is asked to confirm it.
+// Without a proof, the receipt has to be the customer's first mail.
 func (w *LegalCancellationWorker) lookup(ctx context.Context, now time.Time, job *LegalCancellationJob, action *LegalAction) bool {
-	lookupCtx, cancel := context.WithTimeout(ctx, cancellationUpstreamTimeout)
-	defer cancel()
-	found, err := w.sources.FindContracts(lookupCtx, action.Email)
+	found, err := w.sources.FindContracts(ctx, action.Email)
 	if err != nil {
 		return w.handleLookupError(now, job, err)
 	}
 	contracts := activeContracts(found, now)
-	if len(contracts) == 0 {
-		return w.transition(now, job, cancellationChange{Status: jobNotFound})
-	}
 	encoded, err := json.Marshal(contracts)
 	if err != nil {
 		w.scheduleRetry(now, *job)
 		return false
 	}
+	contractID, checkErr := w.namedContract(ctx, *job, action, contracts)
+	if contractID != "" {
+		return w.confirmDirectly(now, job, string(encoded), contractID)
+	}
+	retryCheck := checkErr != nil && job.AttemptCount < paymentCheckAttempts
+	if retryCheck || w.waitsForReceipt(*job) {
+		w.scheduleRetry(now, *job)
+		return false
+	}
+	if isWithdrawal(action) {
+		result := cancellationResult{Outcome: jobManualReview, Contracts: contracts, LastError: describeCheckError(checkErr)}
+		return w.transitionWithoutConfirmation(now, job, result, string(encoded))
+	}
+	if len(contracts) == 0 {
+		return w.transition(now, job, cancellationChange{Status: jobNotFound})
+	}
 	if !anySelectable(contracts) {
-		return w.transitionWithoutConfirmation(now, job, contracts, string(encoded))
+		result := cancellationResult{Outcome: jobOutcome(contracts), Contracts: contracts}
+		return w.transitionWithoutConfirmation(now, job, result, string(encoded))
 	}
 	expiresAt := now.Add(confirmationTokenTTL)
 	fallbackAt := staffFallbackTime(now, contracts)
@@ -40,30 +55,51 @@ func (w *LegalCancellationWorker) lookup(ctx context.Context, now time.Time, job
 	})
 }
 
+// waitsForReceipt reports a cancellation whose receipt is still undelivered.
+// Withdrawals never wait: their job tells staff the refund deadline.
+func (w *LegalCancellationWorker) waitsForReceipt(job LegalCancellationJob) bool {
+	if job.Status != jobPending {
+		return false
+	}
+	sent, err := w.store.LegalReceiptSent(job.LegalActionReference)
+	if err != nil {
+		slog.Error("reading the receipt state failed", "job_id", job.ID)
+		return true
+	}
+	return !sent
+}
+
+func describeCheckError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return "the payment ID check failed: " + describeUpstreamError(err)
+}
+
 // transitionWithoutConfirmation reports contracts the owner cannot select
 // (already ending, Google Play) directly: there is nothing to confirm. Google
 // Play subscriptions make it manual_review: staff cancel them in the Play
-// Console.
-func (w *LegalCancellationWorker) transitionWithoutConfirmation(now time.Time, job *LegalCancellationJob, contracts []Contract, encoded string) bool {
-	outcome := jobOutcome(contracts)
-	result, err := json.Marshal(cancellationResult{Outcome: outcome, Contracts: contracts})
+// Console. Withdrawals are always manual_review.
+func (w *LegalCancellationWorker) transitionWithoutConfirmation(now time.Time, job *LegalCancellationJob, result cancellationResult, contracts string) bool {
+	encoded, err := json.Marshal(result)
 	if err != nil {
 		w.scheduleRetry(now, *job)
 		return false
 	}
 	completedAt := time.Now().UTC()
 	return w.transition(now, job, cancellationChange{
-		Status: outcome, Contracts: encoded, Result: string(result), CompletedAt: &completedAt,
+		Status: result.Outcome, Contracts: contracts, Result: string(encoded), CompletedAt: &completedAt,
 	})
 }
 
 // handleLookupError retries transient failures; after the last attempt the
-// job goes to staff without any customer mail.
+// job goes to staff without any customer mail. Attempts made while the receipt
+// is undelivered do not count: its delivery restarts them.
 func (w *LegalCancellationWorker) handleLookupError(now time.Time, job *LegalCancellationJob, err error) bool {
 	legalCancellationFailures.WithLabelValues(stageUpstream).Inc()
 	attrs := append([]any{"job_id", job.ID, "attempt", job.AttemptCount}, upstreamErrorKind(err)...)
 	slog.Error("legal cancellation contract lookup failed", attrs...)
-	if job.AttemptCount < cancellationMaxAttempts {
+	if job.AttemptCount < cancellationMaxAttempts || w.waitsForReceipt(*job) {
 		w.scheduleRetry(now, *job)
 		return false
 	}
