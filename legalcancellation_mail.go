@@ -53,6 +53,8 @@ type cancellationTexts struct {
 	ended                                           string
 	extraordinaryCancelled, extraordinaryReviewOnly string
 	planReference                                   string
+	withdrawalSubject, withdrawalStopped            string
+	withdrawalNext                                  string
 }
 
 var cancellationTextsEN = cancellationTexts{
@@ -85,6 +87,9 @@ var cancellationTextsEN = cancellationTexts{
 		"Our staff will review your request for extraordinary (immediate) termination separately and contact you.",
 	extraordinaryReviewOnly: "You declared an extraordinary termination. Our staff will review your request for extraordinary (immediate) termination and contact you.",
 	planReference:           "plan reference",
+	withdrawalSubject:       "Your withdrawal declaration %s",
+	withdrawalStopped:       "we have received the withdrawal declaration with reference %s. We have stopped the automatic renewal of the following contract, so no further payment will be collected for it:",
+	withdrawalNext:          "This email is only about the renewal. Our staff will process the withdrawal itself, including any refund, separately and contact you.",
 }
 
 var cancellationTextsDE = cancellationTexts{
@@ -117,6 +122,9 @@ var cancellationTextsDE = cancellationTexts{
 		"Ihren Wunsch nach außerordentlicher (sofortiger) Beendigung prüfen unsere Mitarbeiter gesondert; wir melden uns bei Ihnen.",
 	extraordinaryReviewOnly: "Sie haben eine außerordentliche Kündigung erklärt. Ihren Wunsch nach außerordentlicher (sofortiger) Beendigung prüfen unsere Mitarbeiter; wir melden uns bei Ihnen.",
 	planReference:           "Tarif-Referenz",
+	withdrawalSubject:       "Ihre Widerrufserklärung %s",
+	withdrawalStopped:       "wir haben die Widerrufserklärung mit der Referenz %s erhalten. Die automatische Verlängerung des folgenden Vertrags haben wir gestoppt; dafür wird keine weitere Zahlung eingezogen:",
+	withdrawalNext:          "Diese E-Mail betrifft nur die Verlängerung. Den Widerruf selbst, einschließlich einer etwaigen Erstattung, bearbeiten unsere Mitarbeiter gesondert; wir melden uns bei Ihnen.",
 }
 
 func textsFor(language string) cancellationTexts {
@@ -298,7 +306,7 @@ var staffReasonTexts = map[string]string{
 	reasonNotListed:        "Payments no longer lists this subscription",
 	reasonCancelRejected:   "Payments refused the cancellation (HTTP 400)",
 	reasonRetriesExhausted: "automatic processing kept failing until the retries ran out",
-	reasonNotSelected:      "not selected by the address owner",
+	reasonNotSelected:      "not selected by the address owner or not named in the declaration",
 	reasonEnded:            "ended before it was processed",
 	reasonGooglePlay:       "Google Play subscription: cancel it in the Play Console",
 	reasonResumed:          "was already cancelled when the request arrived but renews again; not selectable, so not cancelled automatically",
@@ -308,18 +316,28 @@ var staffReasonTexts = map[string]string{
 // staffEmail builds an English staff mail; the customer's name, address and
 // declaration are in the staff copy of the receipt for the same reference.
 func staffEmail(action *LegalAction, subject, messageSuffix string, lines ...string) cancellationEmail {
-	header := []string{
-		"Cancellation processing for " + action.Reference,
-		"Termination type: " + action.TerminationType,
-		"Requested end: " + action.RequestedEnd,
+	header := append(staffDeclarationLines(action),
 		"At submission, Coflnet did not verify the submitter's identity or control of the contact address.",
-		submittedLegalText("Contract identifier provided through the form", action.ContractIdentifier),
+		submittedLegalText("Contract identifier provided through the form", action.ContractIdentifier))
+	if action.Scope != "" {
+		header = append(header, submittedLegalText("Part of the contract specified through the form", action.Scope))
 	}
 	return cancellationEmail{
 		Subject:   fmt.Sprintf("Coflnet legal action %s: %s", action.Reference, subject),
 		MessageID: action.Reference + messageSuffix,
 		Body:      strings.Join(append(header, lines...), "\n"),
 		ReplyTo:   action.Email,
+	}
+}
+
+func staffDeclarationLines(action *LegalAction) []string {
+	if isWithdrawal(action) {
+		return []string{"Withdrawal processing for " + action.Reference}
+	}
+	return []string{
+		"Cancellation processing for " + action.Reference,
+		"Termination type: " + action.TerminationType,
+		"Requested end: " + action.RequestedEnd,
 	}
 }
 
@@ -351,7 +369,7 @@ func awaitingStaffEmail(action *LegalAction, job LegalCancellationJob, contracts
 	lines := append([]string{"Status: " + job.Status, "Contracts found:"}, staffContractLines(contracts)...)
 	return staffEmail(action, "cancellation awaiting confirmation", "-cancellation-staff", append(lines, "",
 		"The address owner was sent a confirmation link (valid until "+utcText(job.TokenExpiresAt)+"). "+
-			"Nothing is cancelled until they confirm. If it is neither confirmed nor rejected by about "+utcText(&fallbackAt)+
+			"Nothing is cancelled until they confirm or a later check finds that the declaration names a payment or subscription ID of the contract. If it is neither confirmed nor rejected by about "+utcText(&fallbackAt)+
 			", you get a mail to process the declaration manually.")...)
 }
 
@@ -360,6 +378,7 @@ func fallbackStaffEmail(action *LegalAction, job LegalCancellationJob, contracts
 	return staffEmail(action, "unconfirmed cancellation, process manually", "-cancellation-unconfirmed", append(lines, "",
 		"ACTION REQUIRED: the address owner has not confirmed this cancellation. The declaration took effect on receipt: "+
 			"process it manually and send the customer the end dates.",
+		"Before you cancel, compare the declarant's name and contract text (staff copy of the receipt) with the contract.",
 		"CAUTION: the declarant's identity and control of the email address are NOT verified; anyone can submit any address. "+
 			"The address owner can still answer \"I did not submit this cancellation\" with the link, which stays valid until "+utcText(job.TokenExpiresAt)+". "+
 			"Before you act, re-check the job status: if it is rejected, do not cancel; if it is confirmed, the service "+
@@ -385,20 +404,87 @@ func resultStaffEmail(action *LegalAction, job LegalCancellationJob, result canc
 }
 
 func resultStaffInstruction(action *LegalAction, job LegalCancellationJob, result cancellationResult) string {
-	instruction := "The address owner confirmed; the customer was sent the result above."
-	if job.DecidedAt == nil {
-		instruction = "No contract could be cancelled automatically (already ending or Google Play); the customer was sent the status above without a confirmation link."
+	instruction := "The address owner confirmed; the customer is being sent the result above."
+	switch {
+	case job.DecidedAt != nil:
+	case job.Selected != "":
+		instruction = "Processed without the confirmation link because the declaration named a payment or subscription ID of the contract; the customer is being sent the result above."
+	default:
+		instruction = "No contract could be cancelled automatically (already ending or Google Play); the customer is being sent the status above without a confirmation link."
 	}
 	if hasState(result.Contracts, contractGooglePlay) {
-		instruction += " ACTION REQUIRED: cancel the subscriptions marked googleplay in the Google Play Console; the customer was told that we take care of it."
+		instruction += " ACTION REQUIRED: cancel the subscriptions marked googleplay in the Google Play Console; the customer is being told that we take care of it."
 	}
 	if hasState(result.Contracts, contractManualReview) || hasState(result.Contracts, contractFailed) {
-		instruction += " ACTION REQUIRED: process the contracts marked manual_review or failed (not those marked not selected); the customer was told that staff handle them."
+		instruction += " ACTION REQUIRED: process the contracts marked manual_review or failed (not those marked not selected); the customer is being told that staff handle them."
 	}
 	if action.TerminationType != "extraordinary" {
 		return instruction
 	}
 	return instruction + " ACTION REQUIRED: the customer declared an extraordinary termination; anything cancelled ends only at the end of the billing period. Review the request for extraordinary termination."
+}
+
+// withdrawalRefundDays is the refund deadline after receipt (section 357 BGB).
+const withdrawalRefundDays = 14
+
+// withdrawalRefundDeadline is the last day for a refund, in German time.
+func withdrawalRefundDeadline(action *LegalAction) string {
+	received := action.ReceivedAt.In(zoneForCheckout("DE", "").location)
+	return received.AddDate(0, 0, withdrawalRefundDays).Format("2006-01-02")
+}
+
+// withdrawalStaffEmail is the one staff mail of a withdrawal, whatever its
+// outcome: only staff can decide on the withdrawal and refund it.
+func withdrawalStaffEmail(action *LegalAction, job LegalCancellationJob, result cancellationResult, coverage lookupCoverage) cancellationEmail {
+	deadline := withdrawalRefundDeadline(action)
+	lines := []string{"Status: " + job.Status}
+	if result.LastError != "" {
+		lines = append(lines, "Last error: "+result.LastError)
+	}
+	lines = append(lines, withdrawalContractLines(job, result)...)
+	notSearched := append([]string{legacyBazaarProGap}, coverage.NotSearched...)
+	return staffEmail(action, "ACTION REQUIRED: withdrawal, refund deadline "+deadline, "-withdrawal-staff", append(lines, "",
+		withdrawalRenewalText(result),
+		"ACTION REQUIRED: process the withdrawal by "+deadline+" (14 days after receipt). Check whether a right of withdrawal exists "+
+			"and whether compensation for the use so far is due. Nothing is refunded automatically.",
+		"Payments' refund endpoint only accepts invoices up to 3 days old; make later refunds in the payment provider's dashboard.",
+		"Only subscriptions of the contact address were searched, not one-off purchases. Not searched automatically: "+
+			strings.Join(notSearched, "; ")+".")...)
+}
+
+func withdrawalContractLines(job LegalCancellationJob, result cancellationResult) []string {
+	if job.Status == withdrawalPrefix+jobStale || job.Status == withdrawalPrefix+jobLookupFailed {
+		return []string{"Contracts found: not looked up"}
+	}
+	if len(result.Contracts) == 0 {
+		return []string{"Contracts found: none"}
+	}
+	return append([]string{"Contracts found:"}, staffContractLines(result.Contracts)...)
+}
+
+func withdrawalRenewalText(result cancellationResult) string {
+	if hasState(result.Contracts, contractCancelled) {
+		return "Renewal: STOPPED for the contract marked cancelled, because the declaration named a payment or subscription ID of it. " +
+			"The customer is being told so, and that staff process the withdrawal itself."
+	}
+	return "Renewal: NOT confirmed as stopped by the service. Check the contracts and stop the renewal yourself if the withdrawal concerns one. " +
+		"The customer was sent nothing except the receipt, which may still be pending."
+}
+
+// withdrawalCustomerEmail tells the customer only that the renewal was
+// stopped: whether the withdrawal is valid is for staff to decide.
+func withdrawalCustomerEmail(action *LegalAction, result cancellationResult) cancellationEmail {
+	texts := textsFor(action.Language)
+	var labels []string
+	for _, contract := range result.Contracts {
+		if contract.State == contractCancelled {
+			labels = append(labels, "- "+contractLabel(texts, contract))
+		}
+	}
+	return customerEmail(action, fmt.Sprintf(texts.withdrawalSubject, action.Reference), "-withdrawal-result",
+		fmt.Sprintf(texts.withdrawalStopped, action.Reference)+"\n"+strings.Join(labels, "\n"),
+		texts.withdrawalNext,
+	)
 }
 
 // staffContractLines lists everything staff need to act on a contract.

@@ -50,7 +50,8 @@ type accountResolver interface {
 
 // paymentsContractSource lists and cancels subscriptions of one Payments
 // instance through the generated client (clients/payments). It only calls
-// GET /api/Subscription/u/{userId} and DELETE /api/Subscription/cancel/{id}.
+// GET /api/Subscription/u/{userId}, GET /api/Subscription/{id}/invoices and
+// DELETE /api/Subscription/cancel/{id}.
 type paymentsContractSource struct {
 	name      string
 	client    *payments.ClientWithResponses
@@ -209,6 +210,28 @@ func (s *paymentsContractSource) Cancel(ctx context.Context, contract Contract) 
 		return errors.Join(errSubscriptionBusy, statusErr)
 	}
 	return errors.Join(errCancelRejected, statusErr)
+}
+
+// PaymentIDs lists the contract's invoice ids via
+// GET /api/Subscription/{externalId}/invoices?userId=; Payments answers 400
+// for a subscription the account does not own.
+func (s *paymentsContractSource) PaymentIDs(ctx context.Context, contract Contract) ([]string, error) {
+	userID := contract.Account
+	params := &payments.GetSubscriptionInvoicesParams{UserId: &userID}
+	response, err := s.client.GetSubscriptionInvoicesWithResponse(ctx, contract.ExternalID, params)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode() != http.StatusOK || response.JSON200 == nil {
+		return nil, &upstreamStatusError{service: "payments", status: response.StatusCode()}
+	}
+	ids := make([]string, 0, len(*response.JSON200))
+	for _, invoice := range *response.JSON200 {
+		if id := valueOf(invoice.Id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
 }
 
 // paymentsBusyMessage is the fixed text of Payments' SubscriptionBusyException

@@ -13,12 +13,14 @@ import (
 	"unicode/utf8"
 
 	"path/filepath"
+	"runtime/debug"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
+	"github.com/gofiber/fiber/v2/middleware/recover"
 )
 
 var (
@@ -70,9 +72,41 @@ func NewApiHandler(databaseHandler *DatabaseHandler) *ApiHandler {
 	}
 }
 
+const (
+	feedbackBodyLimit         = 1024 * 1024
+	feedbackRequestsPerClient = 30
+	feedbackRateWindow        = time.Minute
+)
+
+// registerFeedbackRoutes adds the feedback endpoints behind their shared
+// size and rate limits.
+func (h *ApiHandler) registerFeedbackRoutes(app *fiber.App) {
+	guard := feedbackGuard(newWindowLimiter(feedbackRequestsPerClient, feedbackRateWindow))
+	app.Post("/api", guard, h.feedbackPostRequest)
+	app.Post("/api/songvoter-feedback", guard, h.feedbackSongvoterPostRequest)
+	app.Post("/api/pro-skyblock-feedback", guard, h.feedbackProSkyblocPostRequest)
+}
+
+// feedbackGuard must stay off the legal action route: a declaration is never
+// refused because of a limit.
+func feedbackGuard(limiter *windowLimiter) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		if !limiter.allow(clientKey(c), time.Now()) {
+			feedbackRejectedCounter.WithLabelValues("rate_limited").Inc()
+			return fiber.ErrTooManyRequests
+		}
+		if len(c.Request().Body()) > feedbackBodyLimit {
+			feedbackRejectedCounter.WithLabelValues("body_too_large").Inc()
+			return fiber.ErrRequestEntityTooLarge
+		}
+		return c.Next()
+	}
+}
+
 // newFiberApp builds the app with the middleware every route depends on.
 func newFiberApp() *fiber.App {
 	app := fiber.New()
+	app.Use(recoverPanics())
 	app.Use(cors.New(cors.Config{
 		AllowOrigins:     "https://pro.skyblock.bz,https://songvoter.coflnet.com,https://sky.coflnet.com,https://coflnet.com,https://www.coflnet.com",
 		AllowMethods:     "GET,POST,HEAD,PUT,DELETE,PATCH,OPTIONS",
@@ -82,6 +116,28 @@ func newFiberApp() *fiber.App {
 	}))
 	app.Use(rejectEncodedBody)
 	return app
+}
+
+// recoverPanics keeps the service alive when a handler panics. The reply is
+// generic because fiber would otherwise send the panic value to the client.
+func recoverPanics() fiber.Handler {
+	const panicked = "panicked"
+	catch := recover.New(recover.Config{
+		EnableStackTrace: true,
+		// The panic value can contain submitted data, so it is not logged.
+		StackTraceHandler: func(c *fiber.Ctx, _ any) {
+			c.Locals(panicked, true)
+			slog.Error("request handler panicked", "route", c.Route().Path, "stack", string(debug.Stack()))
+			errorsCounter.Inc()
+		},
+	})
+	return func(c *fiber.Ctx) error {
+		err := catch(c)
+		if c.Locals(panicked) != nil {
+			return fiber.ErrInternalServerError
+		}
+		return err
+	}
 }
 
 // rejectEncodedBody refuses compressed requests. Fiber's Body and fasthttp's
@@ -117,9 +173,7 @@ func (h *ApiHandler) startApi() error {
 	}
 
 	app.Get("/health", h.healthRequest)
-	app.Post("/api", h.feedbackPostRequest)
-	app.Post("/api/songvoter-feedback", h.feedbackSongvoterPostRequest)
-	app.Post("/api/pro-skyblock-feedback", h.feedbackProSkyblocPostRequest)
+	h.registerFeedbackRoutes(app)
 
 	// Contact form (landing page) with multi-layered anti-spam.
 	contact := NewContactHandler(h.databaseHandler)
@@ -242,9 +296,7 @@ func (h *ApiHandler) feedbackPostRequest(c *fiber.Ctx) error {
 
 	err = h.saveFeedback(feedback)
 	if err != nil && !errors.Is(err, ErrDuplicateFeedback) {
-		slog.Error("there was an error when saving feedback in db", "err", err)
-		errorsCounter.Inc()
-		return err
+		return feedbackStoreFailed(err)
 	}
 
 	// Saving succeeds before delivery. Retry delivery even when the payload was
@@ -275,9 +327,7 @@ func (h *ApiHandler) feedbackSongvoterPostRequest(c *fiber.Ctx) error {
 			return nil
 		}
 
-		slog.Error("there was an error when saving feedback in db", "err", err)
-		errorsCounter.Inc()
-		return err
+		return feedbackStoreFailed(err)
 	}
 
 	feedbackCounter.Inc()
@@ -300,15 +350,20 @@ func (h *ApiHandler) feedbackProSkyblocPostRequest(c *fiber.Ctx) error {
 			return nil
 		}
 
-		slog.Error("there was an error when saving feedback in db", "err", err)
-		errorsCounter.Inc()
-		return err
+		return feedbackStoreFailed(err)
 	}
 
 	feedbackCounter.Inc()
 
 	c.Status(204)
 	return nil
+}
+
+// feedbackStoreFailed logs the database error and hides it from the client.
+func feedbackStoreFailed(err error) error {
+	slog.Error("there was an error when saving feedback in db", "err", err)
+	errorsCounter.Inc()
+	return fiber.NewError(fiber.StatusInternalServerError, "could not store feedback")
 }
 
 // rejectFeedback counts, logs (Warn, not Error, so it doesn't page), and returns the HTTP 400 for a client validation failure.

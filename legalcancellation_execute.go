@@ -30,19 +30,22 @@ const (
 	reasonEnded            = "ended"      // the contract ended before it was processed
 	reasonGooglePlay       = "googleplay" // staff cancel it in the Play Console
 	reasonResumed          = "resumed"    // was ending at lookup, renews again: never selected, so not cancelled
-	// reasonCancelRequested marks a contract Payments accepted a cancel for
-	// whose end date was not confirmed yet; a retry reports it as cancelled.
+	// reasonCancelRequested marks a contract whose cancel call was about to be
+	// made; when a retry finds it ending, it reports it as cancelled.
 	reasonCancelRequested = "cancel_requested"
 )
 
 const googlePlayProvider = "googleplay"
 
-var errCancellationUnconfirmed = errors.New("cancellation not visible after cancelling")
+var (
+	errCancellationUnconfirmed = errors.New("cancellation not visible after cancelling")
+	errProgressNotSaved        = errors.New("cancellation progress not saved")
+	errJobMoved                = errors.New("legal cancellation job has another status")
+)
 
 // cancellationResult is the outcome persisted in the job, so every resend of
-// the mails renders the same text. Contracts lists every contract found;
-// Processed marks those already decided, so a retry continues where the
-// previous attempt stopped.
+// the mails renders the same text. Processed marks contracts already decided,
+// so a retry continues where the previous attempt stopped.
 type cancellationResult struct {
 	Outcome   string     `json:"outcome"`
 	LastError string     `json:"lastError,omitempty"`
@@ -104,14 +107,15 @@ func isGooglePlay(contract Contract) bool {
 	return strings.EqualFold(contract.Provider, googlePlayProvider)
 }
 
-// execute cancels the contracts the owner confirmed. Ownership of the address
-// is proven by the confirmation link, so non-resumable providers (PayPal) are
-// cancelled too.
+// execute cancels the contracts the owner confirmed or the declaration named.
+// The confirmation link proves ownership of the address, a payment id that of
+// the contract, so non-resumable providers (PayPal) are cancelled too.
 func (w *LegalCancellationWorker) execute(ctx context.Context, now time.Time, job *LegalCancellationJob, action *LegalAction) bool {
-	if job.Status == jobConfirmed && !w.transition(now, job, cancellationChange{Status: jobProcessing}) {
+	confirmed := job.Status == jobConfirmed || job.Status == jobWithdrawalConfirmed
+	if confirmed && !w.transition(now, job, cancellationChange{Status: jobProcessing}) {
 		return false
 	}
-	if job.Status != jobProcessing {
+	if job.Status != jobProcessing && job.Status != jobWithdrawalProcessing {
 		return true
 	}
 	contracts, err := executionProgress(*job)
@@ -120,9 +124,11 @@ func (w *LegalCancellationWorker) execute(ctx context.Context, now time.Time, jo
 		w.scheduleRetry(now, *job)
 		return false
 	}
-	executeCtx, cancel := context.WithTimeout(ctx, cancellationUpstreamTimeout)
-	defer cancel()
-	result, err := w.cancelSelected(executeCtx, action, contracts, now)
+	result, err := w.cancelSelected(ctx, *job, action, contracts, now)
+	if errors.Is(err, errProgressNotSaved) {
+		w.scheduleRetry(now, *job)
+		return false
+	}
 	if err != nil {
 		return w.handleExecuteError(now, job, result, err)
 	}
@@ -132,7 +138,8 @@ func (w *LegalCancellationWorker) execute(ctx context.Context, now time.Time, jo
 // executionProgress continues from the saved progress, or starts from the
 // contracts found. Contracts the owner could select but left unchecked are
 // settled as not selected and keep their state; the others (already ending,
-// Google Play) are refreshed and reported like selected ones.
+// Google Play) are refreshed and reported like selected ones, except when the
+// declaration named its contract: it says nothing about the others.
 func executionProgress(job LegalCancellationJob) ([]Contract, error) {
 	if job.Result != "" {
 		result, err := decodeResult(job.Result)
@@ -142,7 +149,26 @@ func executionProgress(job LegalCancellationJob) ([]Contract, error) {
 	if err != nil {
 		return nil, err
 	}
-	return markUnselected(contracts, job.Selected)
+	contracts, err = markUnselected(contracts, job.Selected)
+	if job.DecidedAt == nil {
+		contracts = settleUnnamed(contracts)
+	}
+	return contracts, err
+}
+
+// Skip unrelated ending contracts. They may have resumed since lookup.
+func settleUnnamed(contracts []Contract) []Contract {
+	kept := contracts[:0]
+	for _, contract := range contracts {
+		if contract.State == contractEnding {
+			continue
+		}
+		if contract.State == contractGooglePlay {
+			contract = settled(contract, contractGooglePlay, reasonNotSelected)
+		}
+		kept = append(kept, contract)
+	}
+	return kept
 }
 
 // markUnselected settles the contracts the owner could select but left
@@ -163,13 +189,16 @@ func markUnselected(contracts []Contract, selected string) ([]Contract, error) {
 
 // cancelSelected processes the contracts in order; on an error it returns
 // what was done so far together with it.
-func (w *LegalCancellationWorker) cancelSelected(ctx context.Context, action *LegalAction, contracts []Contract, now time.Time) (cancellationResult, error) {
+func (w *LegalCancellationWorker) cancelSelected(ctx context.Context, job LegalCancellationJob, action *LegalAction, contracts []Contract, now time.Time) (cancellationResult, error) {
 	for index := range contracts {
 		if contracts[index].Processed {
 			continue
 		}
-		updated, err := w.processContract(ctx, action, contracts[index], now)
-		contracts[index] = updated
+		decided, err := w.decideContract(ctx, action, contracts[index], now)
+		contracts[index] = decided
+		if err == nil && !decided.Processed {
+			err = w.cancelRecorded(ctx, job, contracts, index, now)
+		}
 		if err != nil {
 			return cancellationResult{Contracts: contracts}, err
 		}
@@ -177,8 +206,27 @@ func (w *LegalCancellationWorker) cancelSelected(ctx context.Context, action *Le
 	return cancellationResult{Outcome: jobOutcome(contracts), Contracts: contracts}, nil
 }
 
-// processContract decides one selected contract from its current state.
-func (w *LegalCancellationWorker) processContract(ctx context.Context, action *LegalAction, contract Contract, now time.Time) (Contract, error) {
+// cancelRecorded stores that the contract is about to be cancelled, then
+// cancels it: a retry after a crash or a lost response must report it as
+// cancelled by us, not as already ending. A busy subscription was not touched,
+// so the mark of this call is taken back.
+func (w *LegalCancellationWorker) cancelRecorded(ctx context.Context, job LegalCancellationJob, contracts []Contract, index int, now time.Time) error {
+	previousReason := contracts[index].Reason
+	contracts[index].Reason = reasonCancelRequested
+	if err := w.saveProgress(job, cancellationResult{Contracts: contracts}); err != nil {
+		return errProgressNotSaved
+	}
+	updated, err := w.cancel(ctx, contracts[index], now)
+	if errors.Is(err, errSubscriptionBusy) {
+		updated.Reason = previousReason
+	}
+	contracts[index] = updated
+	return err
+}
+
+// decideContract settles one contract from its current state; one it leaves
+// unprocessed is to be cancelled.
+func (w *LegalCancellationWorker) decideContract(ctx context.Context, action *LegalAction, contract Contract, now time.Time) (Contract, error) {
 	current, found, err := w.sources.Refresh(ctx, contract)
 	if err != nil {
 		return contract, err
@@ -206,14 +254,11 @@ func (w *LegalCancellationWorker) processContract(ctx context.Context, action *L
 	case requestedAfterPeriodEnd(action, current):
 		return settled(current, contractManualReview, reasonRequestedDate), nil
 	}
-	return w.cancel(ctx, current, now)
+	return current, nil
 }
 
 // cancel cancels at period end and reads the resulting end date back.
-// The marker is set before the call, so a lost response (timeout after
-// Payments cancelled) is still reported as cancelled by us on the retry.
 func (w *LegalCancellationWorker) cancel(ctx context.Context, contract Contract, now time.Time) (Contract, error) {
-	contract.Reason = reasonCancelRequested
 	err := w.sources.Cancel(ctx, contract)
 	if errors.Is(err, errCancelRejected) {
 		return settled(contract, contractFailed, reasonCancelRejected), nil
@@ -248,9 +293,9 @@ func settled(contract Contract, state, reason string) Contract {
 // the current period end (in the customer's zone). Ending earlier is not
 // possible, so the period end is then the earliest possible date and the
 // contract is cancelled; a later date needs staff. Without a known period
-// end staff decide as well.
+// end staff decide as well. Withdrawals have no requested date.
 func requestedAfterPeriodEnd(action *LegalAction, contract Contract) bool {
-	if action.RequestedEnd == "earliest" {
+	if isWithdrawal(action) || action.RequestedEnd == "earliest" {
 		return false
 	}
 	requested, err := time.Parse("2006-01-02", action.RequestedEnd)
@@ -287,7 +332,7 @@ func (w *LegalCancellationWorker) handleExecuteError(now time.Time, job *LegalCa
 	legalCancellationFailures.WithLabelValues(stageUpstream).Inc()
 	attrs := append([]any{"job_id", job.ID, "attempt", job.AttemptCount}, upstreamErrorKind(err)...)
 	slog.Error("legal cancellation upstream call failed", attrs...)
-	w.saveProgress(*job, partial)
+	_ = w.saveProgress(*job, partial) // logged there; the retry repeats what is lost
 	if job.AttemptCount < cancellationMaxAttempts {
 		w.scheduleRetry(now, *job)
 		return false
@@ -306,14 +351,15 @@ func failRemaining(partial cancellationResult, err error) cancellationResult {
 	return partial
 }
 
-func (w *LegalCancellationWorker) saveProgress(job LegalCancellationJob, partial cancellationResult) {
+func (w *LegalCancellationWorker) saveProgress(job LegalCancellationJob, partial cancellationResult) error {
 	encoded, err := json.Marshal(partial)
 	if err == nil {
-		err = w.store.SaveLegalCancellationProgress(job.ID, jobProcessing, string(encoded))
+		err = w.store.SaveLegalCancellationProgress(job.ID, job.Status, string(encoded))
 	}
 	if err != nil {
 		slog.Error("saving legal cancellation progress failed", "job_id", job.ID)
 	}
+	return err
 }
 
 // complete stores the outcome; the mails are rendered from it.

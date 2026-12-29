@@ -55,6 +55,13 @@ For server errors, use `error.digest` plus timestamp/path to find the frontend's
 recover server stacks hidden by Next.js. Minified browser frames require source
 maps from the matching frontend build to resolve original source locations.
 
+## feedback limits
+
+The three feedback endpoints reject bodies over 1 MiB (`413`) and more than
+30 requests per minute from one client (`429`), counted per replica in
+`feedback_rejected_total{reason="body_too_large"|"rate_limited"}`. The client
+is identified like for the confirmation endpoints below.
+
 ## contact form (landing page)
 
 `POST /api/contact-form` receives the landing page contact form and delivers it
@@ -154,6 +161,17 @@ minute whether or not SMTP is configured; alert on it to detect stuck jobs.
 The outbox stores only a foreign-key reference to the legal-action record, not a
 second copy of its personal data.
 
+Mails are sent in the order they are due, up to 50 per worker every 5 seconds.
+Each failed attempt puts a retry 10 minutes further back (at most 60), so new
+mails go first but cannot starve retries. Each mailbox gets up to 5 receipts
+for the same declaration in 24 hours. Further repeats are retried later.
+If the action, name, contract identifier or declaration text differs, the
+receipt goes out right away. Only email addresses ignore case and a `+tag`.
+The limit never delays the staff copy or blocks a declaration. Automatic
+cancellation waits for the receipt unless the declaration names a payment ID of
+the contract, so it is delayed too. Postponed receipts
+count towards the oldest-pending gauge of `copy="receipt"`.
+
 Every request must include a client-generated UUID v4 in `submissionId`.
 If the client loses the response, it retries the same declaration and
 `submissionId` with a fresh proof-of-work challenge. The unique database key
@@ -228,17 +246,21 @@ legal hold is set.
 ### automatic cancellation processing
 
 Many cancellation declarations come from people without a contract. Every
-accepted `cancellation` (not `withdrawal`) therefore also gets a durable
+accepted declaration therefore also gets a durable
 `legal_cancellation_jobs` row, created in the same transaction as the
-declaration and its receipt outbox row. A background worker processes a job
-only after the customer receipt of the same declaration was delivered, so the
-receipt always arrives first. Claiming, leasing and backoff work like the
-receipt outbox.
+declaration and its receipt outbox row. A background worker processes it once
+the staff copy of the declaration was delivered. A cancellation that names no
+payment ID of the contract also waits for the customer receipt, so the receipt
+arrives before every other mail; its delivery makes the job due at once and
+restarts its attempts. With a payment ID, a refused or postponed receipt does
+not delay the cancellation, and the result mail can arrive first. Leasing and
+backoff work like the receipt outbox.
 
-Nobody verifies that the submitter controls the email address, so the
-service never cancels anything on the submission alone. It looks the
-contracts up, mails the address a confirmation link, and cancels only what
-the address owner confirms. Staff processing of the declaration stays the
+Nobody verifies that the submitter controls the email address, so an address
+alone never cancels anything. The service looks the contracts up and cancels
+only with one of two proofs: the declaration names a payment or subscription
+ID of the contract (see "payment ID" below), or the address owner confirms
+through an emailed link. Staff processing of the declaration stays the
 baseline; the link is a shortcut. The declaration is effective on receipt
 either way, and the mails say so.
 
@@ -249,8 +271,8 @@ either way, and the mails say so.
    process the declaration from its staff copy, as before this feature.
 1. **Lookup.** The contract sources are asked for the submitted address
    (see below). Expired, ended and never completed (`pending`) subscriptions
-   do not count. Any upstream error is retried (8 attempts, about two hours),
-   then staff get a `lookup_failed` mail; an error never produces a "not
+   do not count. Any upstream error is retried (8 attempts, about two hours,
+   counted from the delivery of a cancellation's receipt), then staff get a `lookup_failed` mail; an error never produces a "not
    found" mail.
    - Nothing active: the customer is told that no active subscription was
      found for the address *in our systems* and asked to contact
@@ -273,6 +295,17 @@ either way, and the mails say so.
      Known risk (accepted): if the mail went out but recording that failed,
      the retry also replaces the token, so the first mail's link answers 404
      and the owner has to use the second mail.
+   - **Payment ID.** The link is skipped when the contract text names an ID
+     that Payments confirms for the contract: its subscription ID, or one of
+     its payments (`GET /api/Subscription/{id}/invoices`, e.g. the PayPal
+     transaction ID in the purchase confirmation). Only words of at least 12
+     characters with a letter and a digit count; numeric IDs (Lemon Squeezy)
+     are sequential and can be guessed. The contract must be renewing and the
+     only selectable one, else the link is sent. A check that fails upstream is
+     retried up to the job's fourth attempt, then the link is sent; the check
+     is repeated once, 10 minutes after every start, until the staff fallback
+     is due. A match cancels like a confirmation (step 3), but only the named
+     contract is processed, and `decided_at` stays empty.
 2. **Staff fallback.** If the owner neither confirms nor rejects by
    `max(confirmation mail sent + 12 h, min(lookup + 72 h, earliest renewal of
    a cancellable contract − 24 h))`, staff get "unconfirmed cancellation,
@@ -316,10 +349,9 @@ either way, and the mails say so.
    - Transient errors and a cancel whose end date does not show up yet are
      retried with the progress kept (a contract already cancelled is never
      cancelled again); after 8 attempts the rest fail to staff. A contract
-     is marked `cancel_requested` before the cancel call and keeps the mark
-     on transport errors, so a cancel whose response was lost (Payments
-     cancelled, the answer timed out) is reported as cancelled by us on the
-     retry rather than as already ending.
+     is stored as `cancel_requested` before the cancel call (no call without
+     it), so a cancel whose response was lost (timeout, crash) is reported as
+     cancelled by us on the retry rather than as already ending.
    An `extraordinary` termination is cancelled at period end and both mails
    say that staff review the request for extraordinary termination.
    The **result mail** goes to the customer (each contract's end date) and to
@@ -328,6 +360,24 @@ either way, and the mails say so.
    "address owner says they did not submit this declaration"; nothing is
    cancelled, the customer gets no further mail, the declaration stays on
    file.
+
+**Withdrawals** use the same lookup and the same payment ID rule, but only to
+stop the renewal; a withdrawal limited to part of a contract never does. They
+never get a confirmation link or a "not found" mail. Staff always get one
+ACTION REQUIRED mail with the contracts found and the refund deadline (14 days
+after receipt): whether the right of withdrawal exists, compensation for use
+and the refund itself are theirs to decide, and one-off purchases are not
+searched. The customer gets a mail besides the receipt only when a renewal was
+stopped; it does not say that the withdrawal is valid. Without a payment ID
+the job ends as `withdrawal_manual_review`. Staff see the error if the check
+kept failing. A withdrawal never waits for the customer's receipt.
+
+All withdrawal statuses start with `withdrawal_`. On rollback, the previous
+worker can claim these jobs but finishes them without cancelling or sending
+result mail. Ten minutes after startup and then hourly, this version queues
+withdrawals from the last 7 days with no job or a job finished without a
+recorded staff result as `withdrawal_review`. Staff get the contracts for
+review. The worker skips the payment ID check and cancels nothing.
 
 Dates in customer mails are shown in each contract's customer zone: Payments'
 `checkoutCountry`/`checkoutRegion` of the subscription map to an IANA zone
@@ -353,6 +403,8 @@ identical text):
 | result | staff | `<ref>-cancellation-result-staff` |
 | result | customer | `<ref>-cancellation-result` |
 | owner rejected | staff | `<ref>-cancellation-rejected` |
+| withdrawal, action required | staff | `<ref>-withdrawal-staff` |
+| withdrawal, renewal stopped | customer | `<ref>-withdrawal-result` |
 
 Staff mails are English, go to the legal inbox with Reply-To the customer and
 list each contract with service, provider, product, plan, subscription id,
@@ -443,19 +495,19 @@ the app's CORS (coflnet.com and www.coflnet.com are allowed), answer
 Viewing works until the token expires, also after a decision; confirm and
 reject are single use (409 `already_decided`). Responses contain no account
 ids, emails or subscription ids. Requests are limited in memory per replica
-(429 `rate_limited`): 60 per minute per token, and a shared budget of 600
-per minute for unknown, expired and malformed tokens. While that budget is
-used up, tokens not resolved within the last hour are refused without a
-database lookup; a token resolved recently keeps working, so a flood of
-random tokens does not lock out a customer who already opened the page. A
-valid token first used during such a flood gets 429 until the minute window
-resets. Behind the ingress all requests share one peer address, and the
-256-bit tokens cannot be guessed, so the limits only protect the database.
+(429 `rate_limited`): 60 per minute per token, and 600 per minute per client
+for unknown, expired and malformed tokens. While a client's budget is used up,
+its requests are refused without a database lookup; other clients are not
+affected. The client is the `CF-Connecting-IP` header (the pod is only
+reachable through a gateway fed by Cloudflare, which overwrites it), else the
+peer address. The 256-bit tokens cannot be guessed, so the limits only protect
+the database.
 
 #### network scope
 
 Feedback calls only SkyIndexer `GET /User/{email}`, Payments
-`GET /api/Subscription/u/{userId}` and
+`GET /api/Subscription/u/{userId}`,
+`GET /api/Subscription/{subscriptionId}/invoices` and
 `DELETE /api/Subscription/cancel/{subscriptionId}`, and (when configured)
 BazaarPro-API `POST /internal/v1/payment-accounts`. The generated clients
 (`clients/`) contain only these operations and fields; that is the

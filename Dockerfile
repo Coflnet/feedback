@@ -14,6 +14,10 @@ RUN go mod download
 COPY . .
 RUN go build -o feedback .
 
+# CI builds this stage on pull requests; the last stage stays the runtime image.
+FROM builder AS test
+RUN go vet ./... && go test ./...
+
 FROM cgr.dev/chainguard/static
 
 WORKDIR /app

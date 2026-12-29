@@ -18,7 +18,8 @@
 #   ./swashbuckle-cli/swagger tofile --output swagger.json bin/Release/net10.0/<Service>.dll v1
 # or download the deployed one from http://<service>/swagger/v1/swagger.json.
 # The Payments operations in the committed subset were checked identical between
-# the deployed spec and a Release build of origin/main (4c55ef2).
+# the deployed spec and a Release build of origin/main (4c55ef2); the invoices
+# operation was added from a Release build of 362f8f8.
 set -euo pipefail
 
 # v2.9.0+ needs github.com/oapi-codegen/runtime v1.9+, which requires Go 1.26.
@@ -39,6 +40,11 @@ subset_payments() {
 			"/api/Subscription/cancel/{subscriptionId}": {
 				delete: (.paths["/api/Subscription/cancel/{subscriptionId}"].delete
 					| .operationId = "CancelSubscription")
+			},
+			"/api/Subscription/{subscriptionId}/invoices": {
+				get: (.paths["/api/Subscription/{subscriptionId}/invoices"].get
+					| .operationId = "GetSubscriptionInvoices"
+					| .responses["200"].content |= {"application/json": .["application/json"]})
 			}
 		},
 		components: {schemas: {
@@ -47,7 +53,9 @@ subset_payments() {
 					"id", "providerSlug", "externalId", "providerPlanId", "status",
 					"renewsAt", "endsAt", "canResume", "manageUrl", "product", "checkoutCountry", "checkoutRegion")))) }),
 			Product: (.components.schemas.Product
-				| {type, properties: (.properties | with_entries(select(.key | IN("title", "slug")))) })
+				| {type, properties: (.properties | with_entries(select(.key | IN("title", "slug")))) }),
+			SubscriptionInvoice: (.components.schemas.SubscriptionInvoice
+				| {type, properties: (.properties | with_entries(select(.key | IN("id")))) })
 		}}
 	}' "$1" > payments/openapi.subset.json
 }

@@ -16,6 +16,12 @@ type memoryOutboxStore struct {
 	staffMarks  int
 	retries     int
 	purged      int64
+	recentSent  int64
+	countErr    error
+}
+
+func (s *memoryOutboxStore) CountReceiptsSentSince(*LegalAction, time.Time) (int64, error) {
+	return s.recentSent, s.countErr
 }
 
 func (s *memoryOutboxStore) ClaimLegalReceiptOutbox(now time.Time, _ time.Duration, _ int) ([]LegalReceiptOutbox, error) {

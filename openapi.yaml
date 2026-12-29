@@ -38,6 +38,12 @@ paths:
           description: No Content
         '400':
           description: Bad Request
+        '413':
+          description: The body exceeds 1 MiB.
+        '429':
+          description: More than 30 feedback requests per minute from one client.
+        '500':
+          description: The feedback could not be stored.
         '502':
           description: Report stored, but Discord delivery failed. Retry the submission.
 
@@ -56,6 +62,12 @@ paths:
           description: No Content
         '400':
           description: Bad Request
+        '413':
+          description: The body exceeds 1 MiB.
+        '429':
+          description: More than 30 feedback requests per minute from one client.
+        '500':
+          description: The feedback could not be stored.
 
   /api/contact-form/challenge:
     get:
@@ -161,12 +173,16 @@ paths:
         the receipt to the requester (Reply-To is the legal inbox).
         SMTP or legal-inbox unavailability does not undo an accepted
         declaration: its delivery job remains queued.
-        A cancellation is additionally queued for automatic processing in the
-        same transaction. After the receipt was delivered, the service looks up
-        the subscriptions of the submitted email address and mails the address a
-        confirmation link (or tells it that no active contract was found).
-        Nothing is cancelled until the address owner confirms through the
-        cancellation endpoints below; otherwise staff process the declaration.
+        The declaration is additionally queued for automatic processing in the
+        same transaction. After the legal inbox got its copy, the service looks up
+        the subscriptions of the submitted email address. If the contract text
+        of a cancellation names a payment or subscription ID of the renewing
+        contract, it is cancelled at the end of its period. Otherwise, once the
+        receipt was delivered, the address is mailed a confirmation link (or told that no active contract
+        was found) and nothing is cancelled until the address owner confirms
+        through the cancellation endpoints below; without an answer staff
+        process the declaration. For a withdrawal such an ID only stops the
+        renewal; staff always process the withdrawal itself.
         See the README.
       requestBody:
         required: true
@@ -225,7 +241,7 @@ paths:
         '413':
           description: '`{"error":"too_large"}`: the body exceeds 4 KiB.'
         '429':
-          description: '`{"error":"rate_limited"}`: more than 60 requests per minute for one token, or the shared budget of 600 unknown, expired or malformed tokens per minute is used up. While it is, tokens not resolved in the last hour are refused without a lookup; tokens resolved recently keep working.'
+          description: '`{"error":"rate_limited"}`: more than 60 requests per minute for one token, or this client used up its 600 unknown, expired or malformed tokens per minute. While it is, the client''s requests are refused without a lookup; other clients are not affected.'
         '503':
           description: '`{"error":"unavailable"}`: storage unavailable.'
   /api/legal-action/cancellation/confirm:

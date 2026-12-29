@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -29,7 +30,14 @@ const (
 	staffFallbackMinDelay = 12 * time.Hour
 	// Declarations received longer ago than this when the worker first sees
 	// them (a backlog, e.g. after a long outage) are left to staff.
-	staleDeclarationAge  = 7 * 24 * time.Hour
+	staleDeclarationAge = 7 * 24 * time.Hour
+	// requeueDelay outlasts the old pod of a rolling deployment, which accepts
+	// withdrawals without a job and finishes theirs unprocessed.
+	requeueDelay    = 10 * time.Minute
+	requeueInterval = time.Hour
+	// paymentCheckAttempts is how many attempts a job has for the payment ID
+	// check before it counts as no match.
+	paymentCheckAttempts = 4
 	defaultConfirmOrigin = "https://coflnet.com"
 )
 
@@ -48,23 +56,30 @@ const (
 	jobFailed               = "failed"
 	jobRejected             = "rejected"
 	jobStale                = "stale" // received too long before processing: no automatic handling
+	// Older workers finish unknown statuses without sending mail.
+	withdrawalPrefix        = "withdrawal_"
+	jobWithdrawalPending    = withdrawalPrefix + jobPending
+	jobWithdrawalConfirmed  = withdrawalPrefix + jobConfirmed
+	jobWithdrawalProcessing = withdrawalPrefix + jobProcessing
+	// Staff may have settled the withdrawal already: it is never cancelled here.
+	jobWithdrawalReview = withdrawalPrefix + "review"
 )
 
 var legalCancellationOutcomes = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "legal_cancellation_outcomes_total",
-	Help: "automatic cancellation jobs entering a status, by status",
+	Help: "automatic cancellation and withdrawal jobs entering a status, by status",
 }, []string{"outcome"})
 
 // legalCancellationFailures counts failed attempts, by stage: "upstream"
 // (Payments/indexer), "staff_mail" or "customer_mail".
 var legalCancellationFailures = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "legal_cancellation_failures_total",
-	Help: "failed automatic cancellation attempts, by stage",
+	Help: "failed automatic cancellation and withdrawal attempts, by stage",
 }, []string{"stage"})
 
 var legalCancellationOldestPending = promauto.NewGauge(prometheus.GaugeOpts{
 	Name: "legal_cancellation_oldest_pending_seconds",
-	Help: "how long the oldest automatic cancellation job has been waiting for the service (not for the customer), 0 when none",
+	Help: "how long the oldest automatic cancellation or withdrawal job has been waiting for the service (not for the customer), 0 when none",
 })
 
 const (
@@ -83,7 +98,8 @@ func init() {
 	}
 }
 
-// LegalCancellationJob processes one cancellation declaration. It stores a
+// LegalCancellationJob processes one cancellation or withdrawal declaration.
+// Of a withdrawal it can only stop the renewal; staff do the rest. It stores a
 // reference to the declaration, the contracts found and the decisions; the
 // confirmation token is stored only as its SHA-256 hash.
 type LegalCancellationJob struct {
@@ -102,7 +118,8 @@ type LegalCancellationJob struct {
 	StaffFallbackAt *time.Time
 	// DecidedAt is when the address owner confirmed or rejected.
 	DecidedAt *time.Time
-	// Selected is the JSON list of contract ids the owner confirmed.
+	// Selected is the JSON list of contract ids the owner confirmed, or with
+	// DecidedAt empty the one the declaration named by a payment id.
 	Selected string `gorm:"type:text"`
 	// Result is the JSON cancellationResult: progress while processing, the
 	// outcome once CompletedAt is set.
@@ -130,9 +147,12 @@ const (
 
 // cancellationChange is what a status transition writes besides the status.
 type cancellationChange struct {
-	Status          string
-	Contracts       string
-	Result          string
+	Status    string
+	Contracts string
+	Result    string
+	// Selected also restarts the attempt count: the lookup's attempts must not
+	// use up those of the execution.
+	Selected        string
 	TokenExpiresAt  *time.Time
 	StaffFallbackAt *time.Time
 	CompletedAt     *time.Time
@@ -145,10 +165,11 @@ type LegalCancellationStore interface {
 	LoadLegalCancellationJob(id uint64) (*LegalCancellationJob, error)
 	// TransitionLegalCancellation applies the change if the job still has
 	// status from and reports whether it did. Attempts are counted from the
-	// job's creation and again from the owner's decision.
+	// job's creation and again from the decision to cancel.
 	TransitionLegalCancellation(id uint64, from string, change cancellationChange) (bool, error)
 	// SaveLegalCancellationProgress keeps the partial result of a failed
-	// attempt while the job still has the status.
+	// attempt while the job still has the status, else it fails: nothing may
+	// be cancelled for a job that was handed on.
 	SaveLegalCancellationProgress(id uint64, status, result string) error
 	// SetLegalCancellationToken stores the hash of a new confirmation token
 	// and the staff fallback time while the confirmation mail is unsent and
@@ -159,6 +180,16 @@ type LegalCancellationStore interface {
 	// ScheduleLegalCancellation releases the lease and sets the next attempt,
 	// unless the status changed meanwhile (then the job stays due).
 	ScheduleLegalCancellation(id uint64, status string, next time.Time) error
+	// LegalReceiptSent reports whether the customer receipt was delivered.
+	LegalReceiptSent(reference string) (bool, error)
+	// QueueMissingWithdrawals queues withdrawals received since the given time
+	// for review, due at the given time, if they have no job or one that was
+	// finished without the staff result.
+	QueueMissingWithdrawals(receivedSince, due time.Time) (int64, error)
+	// RecheckAwaitingCancellations makes jobs that wait for the address owner
+	// before their staff fallback due at the given time, never later than
+	// they already are.
+	RecheckAwaitingCancellations(due time.Time) (int64, error)
 }
 
 // contractFinder is what the worker needs from the contract sources.
@@ -166,6 +197,7 @@ type contractFinder interface {
 	FindContracts(ctx context.Context, email string) ([]Contract, error)
 	Refresh(ctx context.Context, contract Contract) (Contract, bool, error)
 	Cancel(ctx context.Context, contract Contract) error
+	PaymentIDs(ctx context.Context, contract Contract) ([]string, error)
 }
 
 type LegalCancellationWorker struct {
@@ -174,6 +206,8 @@ type LegalCancellationWorker struct {
 	mailer         CancellationMailer
 	confirmBaseURL string
 	wake           chan struct{}
+	// rechecked is set once the waiting jobs were queued for a new check.
+	rechecked bool
 }
 
 func NewLegalCancellationWorker(store LegalCancellationStore, sources contractFinder, mailer CancellationMailer, confirmBaseURL string) *LegalCancellationWorker {
@@ -205,28 +239,42 @@ func (w *LegalCancellationWorker) Wake() {
 func (w *LegalCancellationWorker) Run(ctx context.Context) {
 	ticker := time.NewTicker(cancellationPoll)
 	defer ticker.Stop()
-	w.ProcessOnce(ctx, time.Now().UTC())
+	requeue := time.NewTimer(requeueDelay)
+	defer requeue.Stop()
+	w.processDue(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-ticker.C:
-			w.ProcessOnce(ctx, now.UTC())
+		case <-requeue.C:
+			requeue.Reset(w.queueExisting(time.Now().UTC()))
+		case <-ticker.C:
+			w.processDue(ctx)
 		case <-w.wake:
-			w.ProcessOnce(ctx, time.Now().UTC())
+			w.processDue(ctx)
 		}
 	}
 }
 
-func (w *LegalCancellationWorker) ProcessOnce(ctx context.Context, now time.Time) {
+// processDue handles due jobs one by one, so that many of them, e.g. mass
+// submissions waiting for their receipt, cannot hold back the others for long.
+func (w *LegalCancellationWorker) processDue(ctx context.Context) {
+	drainOutbox(time.Now().UTC(), func(now time.Time) bool {
+		return ctx.Err() == nil && w.ProcessOnce(ctx, now)
+	})
+}
+
+// ProcessOnce reports whether there was a job to process.
+func (w *LegalCancellationWorker) ProcessOnce(ctx context.Context, now time.Time) bool {
 	jobs, err := w.store.ClaimLegalCancellationJobs(now, cancellationLease, cancellationBatchSize)
 	if err != nil {
 		slog.Error("claiming legal cancellation jobs failed")
-		return
+		return false
 	}
 	for _, job := range jobs {
 		w.processJob(ctx, now, job)
 	}
+	return len(jobs) > 0
 }
 
 func (w *LegalCancellationWorker) processJob(ctx context.Context, now time.Time, job LegalCancellationJob) {
@@ -243,33 +291,48 @@ func (w *LegalCancellationWorker) processJob(ctx context.Context, now time.Time,
 }
 
 // decide runs the upstream work the status calls for. It returns false when
-// the job was rescheduled or is handled elsewhere.
+// the job was rescheduled or is handled elsewhere. A lookup can continue with
+// the execution in the same run, so both share one timeout within the lease.
 func (w *LegalCancellationWorker) decide(ctx context.Context, now time.Time, job *LegalCancellationJob, action *LegalAction) bool {
+	ctx, cancel := context.WithTimeout(ctx, cancellationUpstreamTimeout)
+	defer cancel()
 	switch job.Status {
-	case jobPending:
+	case jobPending, jobWithdrawalPending, jobWithdrawalReview:
 		if action.ReceivedAt.Before(now.Add(-staleDeclarationAge)) {
-			w.markStale(now, job)
-			return false
+			return w.markStale(now, job, action)
 		}
-		return w.lookup(ctx, now, job, action)
-	case jobConfirmed, jobProcessing:
+		return w.lookup(ctx, now, job, action) && w.execute(ctx, now, job, action)
+	case jobAwaitingConfirmation:
+		return w.recheckAwaiting(ctx, now, job, action)
+	case jobConfirmed, jobProcessing, jobWithdrawalConfirmed, jobWithdrawalProcessing:
 		return w.execute(ctx, now, job, action)
 	}
 	return true
 }
 
 // markStale ends a job of a declaration received too long ago: no lookup, no
-// customer mail. Staff process it from the receipt's staff copy.
-func (w *LegalCancellationWorker) markStale(now time.Time, job *LegalCancellationJob) {
+// customer mail. Staff process a cancellation from the receipt's staff copy; a
+// withdrawal still gets its staff mail, so markStale returns true for it.
+func (w *LegalCancellationWorker) markStale(now time.Time, job *LegalCancellationJob, action *LegalAction) bool {
+	if isWithdrawal(action) {
+		return w.transition(now, job, cancellationChange{Status: jobStale})
+	}
 	finishedAt := time.Now().UTC()
 	if w.transition(now, job, cancellationChange{Status: jobStale, FinishedAt: &finishedAt}) && job.Status == jobStale {
 		slog.Warn("legal cancellation job too old for automatic processing; left to staff", "job_id", job.ID)
 	}
+	return false
 }
+
+func isWithdrawal(action *LegalAction) bool { return action.Action == "withdrawal" }
 
 // deliver sends the mails the status calls for, then finishes or schedules
 // the job.
 func (w *LegalCancellationWorker) deliver(now time.Time, job LegalCancellationJob, action *LegalAction) {
+	if isWithdrawal(action) {
+		w.deliverWithdrawal(now, job, action)
+		return
+	}
 	switch job.Status {
 	case jobNotFound:
 		w.deliverNotFound(now, job, action)
@@ -289,7 +352,10 @@ func (w *LegalCancellationWorker) deliver(now time.Time, job LegalCancellationJo
 // transition moves the job to the next status. When another worker moved it
 // first, job becomes the stored state and the caller continues with that.
 func (w *LegalCancellationWorker) transition(now time.Time, job *LegalCancellationJob, change cancellationChange) bool {
-	from := job.Status
+	from, outcome := job.Status, change.Status
+	if strings.HasPrefix(from, withdrawalPrefix) {
+		change.Status = withdrawalPrefix + outcome
+	}
 	moved, err := w.store.TransitionLegalCancellation(job.ID, from, change)
 	if err != nil {
 		slog.Error("storing legal cancellation status failed", "job_id", job.ID, "status", change.Status)
@@ -299,7 +365,7 @@ func (w *LegalCancellationWorker) transition(now time.Time, job *LegalCancellati
 	if !moved {
 		return w.adoptStoredState(now, job)
 	}
-	legalCancellationOutcomes.WithLabelValues(change.Status).Inc()
+	legalCancellationOutcomes.WithLabelValues(outcome).Inc()
 	slog.Info("legal cancellation status changed", "job_id", job.ID, "from", from, "to", change.Status)
 	applyChange(job, change)
 	return true
@@ -312,6 +378,9 @@ func applyChange(job *LegalCancellationJob, change cancellationChange) {
 	}
 	if change.Result != "" {
 		job.Result = change.Result
+	}
+	if change.Selected != "" {
+		job.Selected, job.AttemptCount = change.Selected, 1
 	}
 	if change.TokenExpiresAt != nil {
 		job.TokenExpiresAt = change.TokenExpiresAt
@@ -337,7 +406,8 @@ func (w *LegalCancellationWorker) adoptStoredState(now time.Time, job *LegalCanc
 	if stored.FinishedAt != nil {
 		return false
 	}
-	stored.AttemptCount = job.AttemptCount
+	// A decision restarts the count at 0; this run is its first attempt.
+	stored.AttemptCount = max(stored.AttemptCount, 1)
 	*job = *stored
 	return true
 }
@@ -374,6 +444,32 @@ func (w *LegalCancellationWorker) deliverResult(now time.Time, job LegalCancella
 		return
 	}
 	if !w.sendCustomer(job, action, mailCustomerResult, job.ResultSentAt, resultCustomerEmail(action, result)) {
+		w.scheduleRetry(now, job)
+		return
+	}
+	w.finish(job)
+}
+
+// deliverWithdrawal sends staff their one mail in every outcome, and the
+// customer one only when their renewal was stopped.
+func (w *LegalCancellationWorker) deliverWithdrawal(now time.Time, job LegalCancellationJob, action *LegalAction) {
+	if job.Status == jobWithdrawalPending || job.Status == jobWithdrawalReview {
+		// Reopened by QueueMissingWithdrawals during this run: look it up first.
+		w.schedule(job, now)
+		return
+	}
+	result, err := decodeResult(job.Result)
+	if err != nil {
+		slog.Error("decoding legal withdrawal result failed", "job_id", job.ID)
+		w.scheduleRetry(now, job)
+		return
+	}
+	if !w.sendStaff(job, mailStaffResult, job.StaffResultSentAt, withdrawalStaffEmail(action, job, result, w.coverage())) {
+		w.scheduleRetry(now, job)
+		return
+	}
+	stopped := hasState(result.Contracts, contractCancelled)
+	if stopped && !w.sendCustomer(job, action, mailCustomerResult, job.ResultSentAt, withdrawalCustomerEmail(action, result)) {
 		w.scheduleRetry(now, job)
 		return
 	}

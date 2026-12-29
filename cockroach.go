@@ -15,13 +15,12 @@ import (
 )
 
 type FeedbackRequest struct {
-	Feedback           string      `json:"feedback"`
-	Data               interface{} `json:"data"`
-	User               string      `json:"user"`
-	Context            string      `json:"context"`
-	FeedbackName       string      `json:"feedbackName"`
-	LegacyFeedbackName string      `json:"fedbackName"`
-	Timestamp          time.Time   `json:"timestamp"`
+	Feedback           string    `json:"feedback"`
+	User               string    `json:"user"`
+	Context            string    `json:"context"`
+	FeedbackName       string    `json:"feedbackName"`
+	LegacyFeedbackName string    `json:"fedbackName"`
+	Timestamp          time.Time `json:"timestamp"`
 }
 
 type Feedback struct {
@@ -111,7 +110,7 @@ func (d *DatabaseHandler) ClaimContactEmailOutbox(now time.Time, lease time.Dura
 	err := d.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("next_attempt_at <= ? AND (locked_until IS NULL OR locked_until < ?)", now, now).
-			Order("next_attempt_at, id").
+			Order(outboxClaimOrder).
 			Limit(limit).
 			Find(&jobs).Error; err != nil {
 			return err
@@ -193,7 +192,7 @@ func (d *DatabaseHandler) ClaimLegalReceiptOutbox(now time.Time, lease time.Dura
 	err := d.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("sent_at IS NULL AND next_attempt_at <= ? AND (locked_until IS NULL OR locked_until < ?)", now, now).
-			Order("next_attempt_at, id").
+			Order(outboxClaimOrder).
 			Limit(limit).
 			Find(&jobs).Error; err != nil {
 			return err
@@ -216,6 +215,33 @@ func (d *DatabaseHandler) ClaimLegalReceiptOutbox(now time.Time, lease time.Dura
 			}).Error
 	})
 	return jobs, err
+}
+
+// outboxClaimOrder gives new mails a head start, so addresses that keep
+// failing cannot delay others. It is bounded, so constant load cannot starve
+// retries.
+const outboxClaimOrder = "next_attempt_at + least(attempt_count, 6) * INTERVAL '10 minutes', id"
+
+// cancellationClaimOrder also puts jobs ahead whose contract is to be cancelled:
+// a renewal could be charged meanwhile.
+const cancellationClaimOrder = "CASE WHEN status IN ('" + jobConfirmed + "', '" + jobProcessing +
+	"', '" + jobWithdrawalConfirmed + "', '" + jobWithdrawalProcessing + "') THEN 0 ELSE 1 END, " + outboxClaimOrder
+
+// CountReceiptsSentSince ignores case and "+tag" only in the email address.
+func (d *DatabaseHandler) CountReceiptsSentSince(action *LegalAction, since time.Time) (int64, error) {
+	var count int64
+	err := d.quiet().Model(&LegalReceiptOutbox{}).
+		Joins("JOIN legal_actions ON legal_actions.reference = legal_receipt_outboxes.legal_action_reference").
+		Where("legal_receipt_outboxes.sent_at >= ?", since).
+		Where(mailboxSQL("legal_actions.email")+" = "+mailboxSQL("?"), action.Email).
+		Where("action = ? AND name = ? AND contract_identifier = ? AND declaration = ?",
+			action.Action, action.Name, action.ContractIdentifier, action.Declaration).
+		Count(&count).Error
+	return count, err
+}
+
+func mailboxSQL(address string) string {
+	return "lower(regexp_replace(" + address + ", '[+][^@]*@', '@'))"
 }
 
 func (d *DatabaseHandler) LoadLegalAction(reference string) (*LegalAction, error) {
@@ -259,8 +285,8 @@ func (d *DatabaseHandler) MarkLegalStaffCopySent(id uint64, sentAt time.Time) er
 }
 
 func (d *DatabaseHandler) MarkLegalReceiptSent(id uint64, sentAt time.Time) error {
-	return d.db.Transaction(func(tx *gorm.DB) error {
-		var outbox LegalReceiptOutbox
+	var outbox LegalReceiptOutbox
+	err := d.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Select("legal_action_reference").
 			Where("id = ? AND sent_at IS NULL", id).
 			First(&outbox).Error; errors.Is(err, gorm.ErrRecordNotFound) {
@@ -278,6 +304,31 @@ func (d *DatabaseHandler) MarkLegalReceiptSent(id uint64, sentAt time.Time) erro
 		}
 		return extendLegalActionExpiry(tx, outbox.LegalActionReference, sentAt)
 	})
+	if err == nil {
+		d.releaseWaitingCancellation(outbox.LegalActionReference, sentAt)
+	}
+	return err
+}
+
+// releaseWaitingCancellation makes a job that waited for the receipt due with
+// all its attempts. It stays out of the transaction that marks the receipt:
+// a conflict with a claim would undo the mark and the receipt be sent twice.
+// If it fails, the job runs at its next attempt.
+func (d *DatabaseHandler) releaseWaitingCancellation(reference string, now time.Time) {
+	err := d.quiet().Model(&LegalCancellationJob{}).
+		Where("legal_action_reference = ? AND status = ? AND finished_at IS NULL", reference, jobPending).
+		Updates(map[string]interface{}{"attempt_count": 0, "next_attempt_at": now}).Error
+	if err != nil {
+		slog.Error("releasing the cancellation waiting for its receipt failed")
+	}
+}
+
+func (d *DatabaseHandler) LegalReceiptSent(reference string) (bool, error) {
+	var sent int64
+	err := d.quiet().Model(&LegalReceiptOutbox{}).
+		Where("legal_action_reference = ? AND sent_at IS NOT NULL", reference).
+		Count(&sent).Error
+	return sent > 0, err
 }
 
 func (d *DatabaseHandler) RetryLegalReceipt(id uint64, nextAttemptAt time.Time) error {
@@ -326,31 +377,57 @@ func (d *DatabaseHandler) PurgeExpiredLegalActions(now time.Time) (int64, error)
 }
 
 // queueLegalCancellation creates the automatic processing job of a
-// cancellation in the transaction that accepts it; withdrawals get none.
+// declaration in the transaction that accepts it.
 func queueLegalCancellation(tx *gorm.DB, action *LegalAction) error {
-	if action.Action != "cancellation" {
-		return nil
+	status := jobPending
+	if isWithdrawal(action) {
+		status = jobWithdrawalPending
 	}
 	return tx.Create(&LegalCancellationJob{
 		LegalActionReference: action.Reference,
-		Status:               jobPending,
+		Status:               status,
 		CreatedAt:            action.ReceivedAt,
 		NextAttemptAt:        action.ReceivedAt,
 	}).Error
 }
 
-// ClaimLegalCancellationJobs leases unfinished due jobs whose customer
-// receipt was already delivered, so the customer gets the receipt first.
+// QueueMissingWithdrawals also reopens jobs an old worker finished
+// without sending the staff result.
+func (d *DatabaseHandler) QueueMissingWithdrawals(receivedSince, due time.Time) (int64, error) {
+	insert := d.quiet().Exec(`INSERT INTO legal_cancellation_jobs (legal_action_reference, created_at, next_attempt_at, attempt_count, status)
+		SELECT reference, received_at, ?::TIMESTAMPTZ, 0, ?::STRING FROM legal_actions
+		WHERE action = 'withdrawal' AND received_at >= ?
+		ON CONFLICT (legal_action_reference) DO UPDATE SET status = excluded.status, next_attempt_at = excluded.next_attempt_at,
+			attempt_count = 0, finished_at = NULL, locked_until = NULL
+		WHERE legal_cancellation_jobs.staff_result_sent_at IS NULL AND legal_cancellation_jobs.finished_at IS NOT NULL`,
+		due, jobWithdrawalReview, receivedSince)
+	return insert.RowsAffected, insert.Error
+}
+
+// RecheckAwaitingCancellations makes jobs waiting for the address owner due
+// before their staff fallback.
+func (d *DatabaseHandler) RecheckAwaitingCancellations(due time.Time) (int64, error) {
+	update := d.quiet().Model(&LegalCancellationJob{}).
+		Where("status = ? AND finished_at IS NULL AND next_attempt_at > ?", jobAwaitingConfirmation, due).
+		Where("customer_notice_sent_at IS NOT NULL AND staff_fallback_sent_at IS NULL").
+		Update("next_attempt_at", due)
+	return update.RowsAffected, update.Error
+}
+
+// ClaimLegalCancellationJobs leases unfinished due jobs whose staff copy or
+// customer receipt was delivered. A refused or postponed receipt must not hold
+// back a proven cancellation or the refund deadline of a withdrawal; the lookup
+// makes unproven cancellations wait for it.
 func (d *DatabaseHandler) ClaimLegalCancellationJobs(now time.Time, lease time.Duration, limit int) ([]LegalCancellationJob, error) {
 	var jobs []LegalCancellationJob
 	err := d.quiet().Transaction(func(tx *gorm.DB) error {
-		sentReceipts := tx.Model(&LegalReceiptOutbox{}).
+		delivered := tx.Model(&LegalReceiptOutbox{}).
 			Select("legal_action_reference").
-			Where("sent_at IS NOT NULL")
+			Where("sent_at IS NOT NULL OR staff_sent_at IS NOT NULL")
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("finished_at IS NULL AND next_attempt_at <= ? AND (locked_until IS NULL OR locked_until < ?)", now, now).
-			Where("legal_action_reference IN (?)", sentReceipts).
-			Order("next_attempt_at, id").
+			Where("legal_action_reference IN (?)", delivered).
+			Order(cancellationClaimOrder).
 			Limit(limit).
 			Find(&jobs).Error; err != nil {
 			return err
@@ -381,18 +458,22 @@ func (d *DatabaseHandler) quiet() *gorm.DB {
 }
 
 // TransitionLegalCancellation moves a job from one status to the next once;
-// false means another worker or the API moved it first.
+// false means another worker or the API moved it first. Once staff were asked
+// to process the job, only its owner's decision can still confirm it.
 func (d *DatabaseHandler) TransitionLegalCancellation(id uint64, from string, change cancellationChange) (bool, error) {
-	update := d.quiet().Model(&LegalCancellationJob{}).
-		Where("id = ? AND status = ? AND finished_at IS NULL", id, from).
-		Updates(transitionColumns(change))
+	query := d.quiet().Model(&LegalCancellationJob{}).
+		Where("id = ? AND status = ? AND finished_at IS NULL", id, from)
+	if change.Selected != "" {
+		query = query.Where("staff_fallback_sent_at IS NULL")
+	}
+	update := query.Updates(transitionColumns(change))
 	return update.RowsAffected == 1, update.Error
 }
 
 func transitionColumns(change cancellationChange) map[string]interface{} {
 	columns := map[string]interface{}{"status": change.Status}
 	optional := map[string]interface{}{
-		"contracts": change.Contracts, "result": change.Result,
+		"contracts": change.Contracts, "result": change.Result, "selected": change.Selected,
 	}
 	for column, value := range optional {
 		if value != "" {
@@ -408,6 +489,9 @@ func transitionColumns(change cancellationChange) map[string]interface{} {
 			columns[column] = *value
 		}
 	}
+	if change.Selected != "" {
+		columns["attempt_count"] = 1
+	}
 	if change.FinishedAt != nil {
 		columns["locked_until"] = nil
 	}
@@ -415,9 +499,13 @@ func transitionColumns(change cancellationChange) map[string]interface{} {
 }
 
 func (d *DatabaseHandler) SaveLegalCancellationProgress(id uint64, status, result string) error {
-	return d.quiet().Model(&LegalCancellationJob{}).
+	update := d.quiet().Model(&LegalCancellationJob{}).
 		Where("id = ? AND status = ? AND completed_at IS NULL", id, status).
-		Update("result", result).Error
+		Update("result", result)
+	if update.Error == nil && update.RowsAffected == 0 {
+		return errJobMoved
+	}
+	return update.Error
 }
 
 // SetLegalCancellationToken replaces the token hash until the confirmation
@@ -493,7 +581,8 @@ func (d *DatabaseHandler) ScheduleLegalCancellation(id uint64, status string, ne
 
 // OldestPendingLegalCancellation returns since when the longest-waiting
 // unfinished job has been waiting for the service: jobs waiting for the
-// address owner do not count until their staff fallback is due.
+// address owner do not count until their staff fallback is due, and jobs
+// confirmed without the owner after such a wait count from then on.
 func (d *DatabaseHandler) OldestPendingLegalCancellation(now time.Time) (*time.Time, error) {
 	var oldest sql.NullTime
 	err := d.db.Model(&LegalCancellationJob{}).
@@ -502,7 +591,8 @@ func (d *DatabaseHandler) OldestPendingLegalCancellation(now time.Time) (*time.T
 			WHEN status = ? AND customer_notice_sent_at IS NOT NULL AND staff_notice_sent_at IS NOT NULL
 				THEN CASE WHEN staff_fallback_sent_at IS NULL AND staff_fallback_at <= ? THEN staff_fallback_at END
 			WHEN decided_at IS NOT NULL THEN decided_at
-			ELSE created_at END)`, jobAwaitingConfirmation, now).
+			WHEN status <> ? AND staff_fallback_at IS NOT NULL THEN staff_fallback_at
+			ELSE created_at END)`, jobAwaitingConfirmation, now, jobAwaitingConfirmation).
 		Scan(&oldest).Error
 	if err != nil || !oldest.Valid {
 		return nil, err
@@ -539,7 +629,9 @@ func (d *DatabaseHandler) DecideLegalCancellation(hash, status, selected string,
 func (d *DatabaseHandler) SaveFeedback(f *Feedback) error {
 	// Try to load the most recent feedback and compare. If identical, skip.
 	var last Feedback
-	res := d.db.Order("created_at desc").First(&last)
+	// created_at is not indexed; CockroachDB's unique_rowid ids are time
+	// ordered. The quiet session keeps the submission out of SQL logs.
+	res := d.quiet().Last(&last)
 	if res.Error == nil {
 		if last.Feedback == f.Feedback && last.AdditionalInformations == f.AdditionalInformations {
 			f.ID = last.ID
@@ -550,7 +642,7 @@ func (d *DatabaseHandler) SaveFeedback(f *Feedback) error {
 		return res.Error
 	}
 
-	res = d.db.Create(f)
+	res = d.quiet().Create(f)
 	if res.Error != nil {
 		return res.Error
 	}
