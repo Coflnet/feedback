@@ -453,7 +453,7 @@ func withdrawalStaffEmail(action *LegalAction, job LegalCancellationJob, result 
 }
 
 func withdrawalContractLines(job LegalCancellationJob, result cancellationResult) []string {
-	if job.Status == jobStale || job.Status == jobLookupFailed {
+	if job.Status == withdrawalPrefix+jobStale || job.Status == withdrawalPrefix+jobLookupFailed {
 		return []string{"Contracts found: not looked up"}
 	}
 	if len(result.Contracts) == 0 {

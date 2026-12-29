@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -55,11 +56,13 @@ const (
 	jobFailed               = "failed"
 	jobRejected             = "rejected"
 	jobStale                = "stale" // received too long before processing: no automatic handling
-	// Withdrawals wait for their lookup in statuses of their own: versions that
-	// only know cancellations finish these jobs instead of cancelling.
-	jobWithdrawalPending = "withdrawal_pending"
+	// Older workers finish unknown statuses without sending mail.
+	withdrawalPrefix        = "withdrawal_"
+	jobWithdrawalPending    = withdrawalPrefix + jobPending
+	jobWithdrawalConfirmed  = withdrawalPrefix + jobConfirmed
+	jobWithdrawalProcessing = withdrawalPrefix + jobProcessing
 	// Staff may have settled the withdrawal already: it is never cancelled here.
-	jobWithdrawalReview = "withdrawal_review"
+	jobWithdrawalReview = withdrawalPrefix + "review"
 )
 
 var legalCancellationOutcomes = promauto.NewCounterVec(prometheus.CounterOpts{
@@ -181,7 +184,7 @@ type LegalCancellationStore interface {
 	LegalReceiptSent(reference string) (bool, error)
 	// QueueMissingWithdrawals queues withdrawals received since the given time
 	// for review, due at the given time, if they have no job or one that was
-	// finished without its lookup.
+	// finished without the staff result.
 	QueueMissingWithdrawals(receivedSince, due time.Time) (int64, error)
 	// RecheckAwaitingCancellations makes jobs that wait for the address owner
 	// before their staff fallback due at the given time, never later than
@@ -301,7 +304,7 @@ func (w *LegalCancellationWorker) decide(ctx context.Context, now time.Time, job
 		return w.lookup(ctx, now, job, action) && w.execute(ctx, now, job, action)
 	case jobAwaitingConfirmation:
 		return w.recheckAwaiting(ctx, now, job, action)
-	case jobConfirmed, jobProcessing:
+	case jobConfirmed, jobProcessing, jobWithdrawalConfirmed, jobWithdrawalProcessing:
 		return w.execute(ctx, now, job, action)
 	}
 	return true
@@ -349,7 +352,10 @@ func (w *LegalCancellationWorker) deliver(now time.Time, job LegalCancellationJo
 // transition moves the job to the next status. When another worker moved it
 // first, job becomes the stored state and the caller continues with that.
 func (w *LegalCancellationWorker) transition(now time.Time, job *LegalCancellationJob, change cancellationChange) bool {
-	from := job.Status
+	from, outcome := job.Status, change.Status
+	if strings.HasPrefix(from, withdrawalPrefix) {
+		change.Status = withdrawalPrefix + outcome
+	}
 	moved, err := w.store.TransitionLegalCancellation(job.ID, from, change)
 	if err != nil {
 		slog.Error("storing legal cancellation status failed", "job_id", job.ID, "status", change.Status)
@@ -359,7 +365,7 @@ func (w *LegalCancellationWorker) transition(now time.Time, job *LegalCancellati
 	if !moved {
 		return w.adoptStoredState(now, job)
 	}
-	legalCancellationOutcomes.WithLabelValues(change.Status).Inc()
+	legalCancellationOutcomes.WithLabelValues(outcome).Inc()
 	slog.Info("legal cancellation status changed", "job_id", job.ID, "from", from, "to", change.Status)
 	applyChange(job, change)
 	return true

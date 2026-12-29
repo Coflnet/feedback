@@ -44,9 +44,8 @@ var (
 )
 
 // cancellationResult is the outcome persisted in the job, so every resend of
-// the mails renders the same text. Contracts lists every contract found;
-// Processed marks those already decided, so a retry continues where the
-// previous attempt stopped.
+// the mails renders the same text. Processed marks contracts already decided,
+// so a retry continues where the previous attempt stopped.
 type cancellationResult struct {
 	Outcome   string     `json:"outcome"`
 	LastError string     `json:"lastError,omitempty"`
@@ -112,10 +111,11 @@ func isGooglePlay(contract Contract) bool {
 // The confirmation link proves ownership of the address, a payment id that of
 // the contract, so non-resumable providers (PayPal) are cancelled too.
 func (w *LegalCancellationWorker) execute(ctx context.Context, now time.Time, job *LegalCancellationJob, action *LegalAction) bool {
-	if job.Status == jobConfirmed && !w.transition(now, job, cancellationChange{Status: jobProcessing}) {
+	confirmed := job.Status == jobConfirmed || job.Status == jobWithdrawalConfirmed
+	if confirmed && !w.transition(now, job, cancellationChange{Status: jobProcessing}) {
 		return false
 	}
-	if job.Status != jobProcessing {
+	if job.Status != jobProcessing && job.Status != jobWithdrawalProcessing {
 		return true
 	}
 	contracts, err := executionProgress(*job)
@@ -151,22 +151,24 @@ func executionProgress(job LegalCancellationJob) ([]Contract, error) {
 	}
 	contracts, err = markUnselected(contracts, job.Selected)
 	if job.DecidedAt == nil {
-		settleUnnamed(contracts)
+		contracts = settleUnnamed(contracts)
 	}
 	return contracts, err
 }
 
-// settleUnnamed settles the contracts markUnselected leaves open. An ending
-// one gets no reason: "not selected" tells the customer that it continues.
-func settleUnnamed(contracts []Contract) {
-	for index, contract := range contracts {
-		switch contract.State {
-		case contractGooglePlay:
-			contracts[index] = settled(contract, contractGooglePlay, reasonNotSelected)
-		case contractEnding:
-			contracts[index] = settled(contract, contractEnding, "")
+// Skip unrelated ending contracts. They may have resumed since lookup.
+func settleUnnamed(contracts []Contract) []Contract {
+	kept := contracts[:0]
+	for _, contract := range contracts {
+		if contract.State == contractEnding {
+			continue
 		}
+		if contract.State == contractGooglePlay {
+			contract = settled(contract, contractGooglePlay, reasonNotSelected)
+		}
+		kept = append(kept, contract)
 	}
+	return kept
 }
 
 // markUnselected settles the contracts the owner could select but left
@@ -352,7 +354,7 @@ func failRemaining(partial cancellationResult, err error) cancellationResult {
 func (w *LegalCancellationWorker) saveProgress(job LegalCancellationJob, partial cancellationResult) error {
 	encoded, err := json.Marshal(partial)
 	if err == nil {
-		err = w.store.SaveLegalCancellationProgress(job.ID, jobProcessing, string(encoded))
+		err = w.store.SaveLegalCancellationProgress(job.ID, job.Status, string(encoded))
 	}
 	if err != nil {
 		slog.Error("saving legal cancellation progress failed", "job_id", job.ID)

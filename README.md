@@ -368,20 +368,15 @@ after receipt): whether the right of withdrawal exists, compensation for use
 and the refund itself are theirs to decide, and one-off purchases are not
 searched. The customer gets a mail besides the receipt only when a renewal was
 stopped; it does not say that the withdrawal is valid. Without a payment ID
-the job ends as `manual_review`, with the error in the staff mail if the check
+the job ends as `withdrawal_manual_review`. Staff see the error if the check
 kept failing. A withdrawal never waits for the customer's receipt.
 
-Withdrawals are queued as `withdrawal_pending`. Versions that only know
-cancellations finish such a job without processing it. That protects only jobs
-before their lookup: before a rollback to such a version, wait until
-`SELECT count(*) FROM legal_cancellation_jobs j JOIN legal_actions a ON
-a.reference = j.legal_action_reference WHERE a.action = 'withdrawal' AND
-j.finished_at IS NULL AND j.status <> 'withdrawal_pending'` is 0, or it mails
-those customers a cancellation result. Ten minutes after
-every start and then hourly, withdrawals of the last 7 days without a job, or
-with one finished that way, are queued as `withdrawal_review`: staff may have
-settled them already, so staff get the mail with the contracts, but no payment
-ID is checked and nothing is cancelled.
+All withdrawal statuses start with `withdrawal_`. On rollback, the previous
+worker can claim these jobs but finishes them without cancelling or sending
+result mail. Ten minutes after startup and then hourly, this version queues
+withdrawals from the last 7 days with no job or a job finished without a
+recorded staff result as `withdrawal_review`. Staff get the contracts for
+review. The worker skips the payment ID check and cancels nothing.
 
 Dates in customer mails are shown in each contract's customer zone: Payments'
 `checkoutCountry`/`checkoutRegion` of the subscription map to an IANA zone

@@ -224,7 +224,8 @@ const outboxClaimOrder = "next_attempt_at + least(attempt_count, 6) * INTERVAL '
 
 // cancellationClaimOrder also puts jobs ahead whose contract is to be cancelled:
 // a renewal could be charged meanwhile.
-const cancellationClaimOrder = "CASE WHEN status IN ('" + jobConfirmed + "', '" + jobProcessing + "') THEN 0 ELSE 1 END, " + outboxClaimOrder
+const cancellationClaimOrder = "CASE WHEN status IN ('" + jobConfirmed + "', '" + jobProcessing +
+	"', '" + jobWithdrawalConfirmed + "', '" + jobWithdrawalProcessing + "') THEN 0 ELSE 1 END, " + outboxClaimOrder
 
 // CountReceiptsSentSince compares mailboxes without case and "+tag".
 func (d *DatabaseHandler) CountReceiptsSentSince(email string, since time.Time) (int64, error) {
@@ -388,17 +389,16 @@ func queueLegalCancellation(tx *gorm.DB, action *LegalAction) error {
 	}).Error
 }
 
-// QueueMissingWithdrawals creates the jobs of withdrawals accepted before
-// withdrawals got one, and reopens those an old version finished: only it
-// finishes a job that still waits for its lookup.
+// QueueMissingWithdrawals also reopens jobs an old worker finished
+// without sending the staff result.
 func (d *DatabaseHandler) QueueMissingWithdrawals(receivedSince, due time.Time) (int64, error) {
 	insert := d.quiet().Exec(`INSERT INTO legal_cancellation_jobs (legal_action_reference, created_at, next_attempt_at, attempt_count, status)
 		SELECT reference, received_at, ?::TIMESTAMPTZ, 0, ?::STRING FROM legal_actions
 		WHERE action = 'withdrawal' AND received_at >= ?
 		ON CONFLICT (legal_action_reference) DO UPDATE SET status = excluded.status, next_attempt_at = excluded.next_attempt_at,
 			attempt_count = 0, finished_at = NULL, locked_until = NULL
-		WHERE legal_cancellation_jobs.status IN (?, ?) AND legal_cancellation_jobs.finished_at IS NOT NULL`,
-		due, jobWithdrawalReview, receivedSince, jobWithdrawalPending, jobWithdrawalReview)
+		WHERE legal_cancellation_jobs.staff_result_sent_at IS NULL AND legal_cancellation_jobs.finished_at IS NOT NULL`,
+		due, jobWithdrawalReview, receivedSince)
 	return insert.RowsAffected, insert.Error
 }
 

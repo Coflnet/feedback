@@ -370,7 +370,49 @@ func TestCockroachReceiptReleasesTheWaitingCancellation(t *testing.T) {
 	}
 }
 
-func TestCockroachReopensOnlyWithdrawalsFinishedWithoutALookup(t *testing.T) {
+func TestCockroachRollbackFinishesWithdrawalsWithoutMail(t *testing.T) {
+	handler := cancellationTestDB(t)
+	worker := LegalCancellationWorker{store: handler}
+	now := cancellationNow
+	for _, path := range [][]string{
+		{jobManualReview}, {jobLookupFailed}, {jobStale},
+		{jobConfirmed, jobProcessing, jobDone},
+		{jobConfirmed, jobProcessing, jobFailed},
+	} {
+		action := acceptTestAction(t, handler, "withdrawal", now)
+		if err := handler.MarkLegalReceiptSent(receiptOutboxFor(t, handler, action.Reference).ID, now); err != nil {
+			t.Fatal(err)
+		}
+		job, _ := cancellationJobFor(t, handler, action.Reference)
+		assertOldWorkerFinishesSilently(t, handler, job.ID, now)
+		for _, status := range path {
+			if !worker.transition(now, &job, cancellationChange{Status: status}) {
+				t.Fatal("transition failed", status)
+			}
+			assertOldWorkerFinishesSilently(t, handler, job.ID, now)
+		}
+	}
+}
+
+func assertOldWorkerFinishesSilently(t *testing.T, handler *DatabaseHandler, id uint64, now time.Time) {
+	t.Helper()
+	// The old claim checks the receipt and lease, but not the status.
+	sent := handler.db.Model(&LegalReceiptOutbox{}).Select("legal_action_reference").Where("sent_at IS NOT NULL")
+	var job LegalCancellationJob
+	err := handler.db.Where("finished_at IS NULL AND next_attempt_at <= ? AND (locked_until IS NULL OR locked_until < ?)", now, now).
+		Where("legal_action_reference IN (?)", sent).First(&job, id).Error
+	if err != nil {
+		t.Fatal(err)
+	}
+	// All other statuses fall through decide and reach finish in deliver.
+	switch job.Status {
+	case "pending", "confirmed", "processing", "not_found", "lookup_failed",
+		"awaiting_confirmation", "rejected", "done", "manual_review", "failed":
+		t.Errorf("old worker would process %q", job.Status)
+	}
+}
+
+func TestCockroachReopensOnlyWithdrawalsFinishedWithoutStaffMail(t *testing.T) {
 	handler := cancellationTestDB(t)
 	since := time.Date(2002, 6, 1, 0, 0, 0, 0, time.UTC)
 	due := since.Add(48 * time.Hour)
@@ -383,8 +425,9 @@ func TestCockroachReopensOnlyWithdrawalsFinishedWithoutALookup(t *testing.T) {
 		{jobWithdrawalReview, true, true},
 		{jobWithdrawalPending, false, false},
 		{jobWithdrawalReview, false, false},
-		{jobManualReview, true, false},
-		{jobDone, true, false},
+		{jobWithdrawalProcessing, true, true},
+		{withdrawalPrefix + jobManualReview, true, true},
+		{withdrawalPrefix + jobDone, true, false},
 	}
 	references := make([]string, len(tests))
 	for index, test := range tests {
@@ -392,6 +435,9 @@ func TestCockroachReopensOnlyWithdrawalsFinishedWithoutALookup(t *testing.T) {
 		columns := map[string]interface{}{"status": test.status, "attempt_count": 3, "locked_until": due}
 		if test.finished {
 			columns["finished_at"] = since
+		}
+		if test.status == withdrawalPrefix+jobDone {
+			columns["staff_result_sent_at"] = since
 		}
 		if err := handler.db.Model(&LegalCancellationJob{}).Where("legal_action_reference = ?", references[index]).
 			Updates(columns).Error; err != nil {

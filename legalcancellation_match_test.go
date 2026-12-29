@@ -294,7 +294,7 @@ func TestWithdrawalNamingItsPaymentStopsTheRenewal(t *testing.T) {
 
 	h.runAt(cancellationNow)
 
-	if job := h.store.snapshot(); job.Status != jobDone || job.FinishedAt == nil || len(h.source.cancelCalls) != 1 {
+	if job := h.store.snapshot(); job.Status != withdrawalPrefix+jobDone || job.FinishedAt == nil || len(h.source.cancelCalls) != 1 {
 		t.Fatalf("status=%s cancels=%v", job.Status, h.source.cancelCalls)
 	}
 	if want := []string{"staff:LA-cancel-withdrawal-staff", "customer:LA-cancel-withdrawal-result"}; !slices.Equal(h.mailer.order, want) {
@@ -329,7 +329,7 @@ func TestWithdrawalWithoutAMatchOnlyGoesToStaff(t *testing.T) {
 			h.runAt(cancellationNow.Add(80 * time.Hour))
 
 			job := h.store.snapshot()
-			if job.Status != jobManualReview || job.FinishedAt == nil || job.TokenHash != nil || len(test.source.cancelCalls) != 0 {
+			if job.Status != withdrawalPrefix+jobManualReview || job.FinishedAt == nil || job.TokenHash != nil || len(test.source.cancelCalls) != 0 {
 				t.Fatalf("job=%#v cancels=%v", job, test.source.cancelCalls)
 			}
 			assertOneWithdrawalStaffMail(t, h)
@@ -356,7 +356,7 @@ func TestWithdrawalLookupFailureGoesToStaffOnce(t *testing.T) {
 		at = h.store.snapshot().NextAttemptAt
 	}
 
-	if job := h.store.snapshot(); job.Status != jobLookupFailed || job.FinishedAt == nil {
+	if job := h.store.snapshot(); job.Status != withdrawalPrefix+jobLookupFailed || job.FinishedAt == nil {
 		t.Fatalf("job = %#v", job)
 	}
 	assertOneWithdrawalStaffMail(t, h)
@@ -370,7 +370,7 @@ func TestWithdrawalWhoseRenewalCannotBeStoppedGoesToStaffOnly(t *testing.T) {
 
 	h.runAt(cancellationNow)
 
-	if job := h.store.snapshot(); job.Status != jobFailed || job.FinishedAt == nil {
+	if job := h.store.snapshot(); job.Status != withdrawalPrefix+jobFailed || job.FinishedAt == nil {
 		t.Fatalf("job = %#v", job)
 	}
 	assertOneWithdrawalStaffMail(t, h)
@@ -387,7 +387,7 @@ func TestStaleWithdrawalStillGoesToStaff(t *testing.T) {
 	h.mailer.staffErr = nil
 	h.runAt(h.store.snapshot().NextAttemptAt)
 
-	if job := h.store.snapshot(); job.Status != jobStale || job.FinishedAt == nil || len(h.source.finds) != 0 {
+	if job := h.store.snapshot(); job.Status != withdrawalPrefix+jobStale || job.FinishedAt == nil || len(h.source.finds) != 0 {
 		t.Fatalf("job=%#v lookups=%v", job, h.source.finds)
 	}
 	assertOneWithdrawalStaffMail(t, h)
@@ -412,7 +412,7 @@ func TestWithdrawalStaffMail(t *testing.T) {
 	action.ReceivedAt = time.Date(2026, 12, 27, 22, 19, 42, 0, time.UTC)
 	coverage := lookupCoverage{NotSearched: []string{"another place"}}
 
-	email := withdrawalStaffEmail(action, LegalCancellationJob{Status: jobManualReview}, cancellationResult{}, coverage)
+	email := withdrawalStaffEmail(action, LegalCancellationJob{Status: withdrawalPrefix + jobManualReview}, cancellationResult{}, coverage)
 
 	assertContainsAll(t, email.Subject, "ACTION REQUIRED: withdrawal, refund deadline 2027-01-10")
 	assertContainsAll(t, email.Body, "Withdrawal processing for LA-cancel", "  | Status: done", "  | the add-on",
@@ -496,7 +496,7 @@ func TestBackfilledWithdrawalIsOnlyListedForStaff(t *testing.T) {
 
 		h.runAt(cancellationNow)
 
-		if job := h.store.snapshot(); job.Status != jobManualReview || h.source.paymentIDCalls != 0 || len(h.source.cancelCalls) != 0 {
+		if job := h.store.snapshot(); job.Status != withdrawalPrefix+jobManualReview || h.source.paymentIDCalls != 0 || len(h.source.cancelCalls) != 0 {
 			t.Fatalf("status=%s checks=%d cancels=%v", job.Status, h.source.paymentIDCalls, h.source.cancelCalls)
 		}
 		assertOneWithdrawalStaffMail(t, h)
@@ -560,7 +560,7 @@ func TestCrashAfterACancelIsReportedAsCancelled(t *testing.T) {
 	h.mailer.customer = nil
 	h.runAt(cancellationNow.Add(cancellationLease + time.Second))
 
-	if job := h.store.snapshot(); job.Status != jobDone || len(h.source.cancelCalls) != 1 || len(h.mailer.customer) != 1 {
+	if job := h.store.snapshot(); job.Status != withdrawalPrefix+jobDone || len(h.source.cancelCalls) != 1 || len(h.mailer.customer) != 1 {
 		t.Fatalf("status=%s cancels=%v mails=%v", job.Status, h.source.cancelCalls, h.mailer.order)
 	}
 }
@@ -587,17 +587,17 @@ func TestNothingIsCancelledWithoutTheStoredIntent(t *testing.T) {
 
 func TestNamedContractLeavesAResumedContractAlone(t *testing.T) {
 	ending := renewingContract("sub_2", "stripe")
+	ending.Product = "Other plan"
 	ending.Status, ending.EndsAt = "cancelled", ending.RenewsAt
 	h := newCancellationHarness(namingAction(testPaymentID), sourceWithPayment(renewingContract("sub_1", "stripe"), ending))
 	h.source.onPaymentIDs = func() { h.source.contracts[1].Status, h.source.contracts[1].EndsAt = "active", nil }
 
 	h.runAt(cancellationNow)
 
-	other := h.result(t).Contracts[1]
-	if job := h.store.snapshot(); job.Status != jobDone || other.State != contractEnding || other.Reason != "" {
-		t.Fatalf("status=%s contract=%#v", job.Status, other)
+	if job := h.store.snapshot(); job.Status != jobDone || !slices.Equal(h.source.cancelCalls, []string{"acct-9137/sub_1"}) {
+		t.Fatalf("status=%s cancels=%v", job.Status, h.source.cancelCalls)
 	}
-	assertContainsAll(t, h.mailer.customer[0].Body, "already cancelled, the contract ends on")
+	assertContainsNone(t, h.mailer.customer[0].Body, "Other plan", "already cancelled")
 }
 
 func TestFailedPaymentCheckIsRetried(t *testing.T) {
@@ -619,8 +619,8 @@ func TestFailedPaymentCheckIsRetried(t *testing.T) {
 
 func TestPaymentCheckThatKeepsFailingCountsAsNoMatch(t *testing.T) {
 	for want, action := range map[string]*LegalAction{
-		jobAwaitingConfirmation: namingAction(testPaymentID),
-		jobManualReview:         newWithdrawalAction(testPaymentID),
+		jobAwaitingConfirmation:            namingAction(testPaymentID),
+		withdrawalPrefix + jobManualReview: newWithdrawalAction(testPaymentID),
 	} {
 		source := sourceWithPayment(renewingContract("sub_1", "stripe"))
 		source.paymentIDsErr = &upstreamStatusError{service: "payments", status: 502}
@@ -634,7 +634,7 @@ func TestPaymentCheckThatKeepsFailingCountsAsNoMatch(t *testing.T) {
 		if job := h.store.snapshot(); job.Status != want || source.paymentIDCalls != paymentCheckAttempts || len(source.cancelCalls) != 0 {
 			t.Fatalf("status=%s want %s, checks=%d", job.Status, want, source.paymentIDCalls)
 		}
-		if want == jobManualReview {
+		if want == withdrawalPrefix+jobManualReview {
 			assertContainsAll(t, h.mailer.staff[0].Body, "Last error: the payment ID check failed: payments answered HTTP 502")
 		}
 	}
