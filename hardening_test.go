@@ -65,9 +65,9 @@ func TestContactWorkerDrainsAllDueJobs(t *testing.T) {
 	}
 }
 
-func TestSixthReceiptIsPostponedAfterTheStaffCopy(t *testing.T) {
+func TestSixthIdenticalDeclarationIsPostponedAfterTheStaffCopy(t *testing.T) {
 	store := newTestStore(newTestAction())
-	store.recentSent = receiptsPerAddress
+	store.recentSent = receiptsPerDeclaration
 	mailer := &scriptedMailer{}
 	logs := captureLogs(t)
 	failures := counterValue(legalDeliveryFailures.WithLabelValues(copyReceipt))
@@ -80,7 +80,7 @@ func TestSixthReceiptIsPostponedAfterTheStaffCopy(t *testing.T) {
 	if counterValue(legalDeliveryFailures.WithLabelValues(copyReceipt)) != failures {
 		t.Fatal("a postponed receipt is not a delivery failure")
 	}
-	if strings.Contains(logs.String(), testCustomer) || !strings.Contains(logs.String(), "address limit reached") {
+	if strings.Contains(logs.String(), testCustomer) || !strings.Contains(logs.String(), "repeat limit reached") {
 		t.Fatalf("unexpected log: %s", logs.String())
 	}
 }

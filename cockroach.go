@@ -227,13 +227,15 @@ const outboxClaimOrder = "next_attempt_at + least(attempt_count, 6) * INTERVAL '
 const cancellationClaimOrder = "CASE WHEN status IN ('" + jobConfirmed + "', '" + jobProcessing +
 	"', '" + jobWithdrawalConfirmed + "', '" + jobWithdrawalProcessing + "') THEN 0 ELSE 1 END, " + outboxClaimOrder
 
-// CountReceiptsSentSince compares mailboxes without case and "+tag".
-func (d *DatabaseHandler) CountReceiptsSentSince(email string, since time.Time) (int64, error) {
+// CountReceiptsSentSince ignores case and "+tag" only in the email address.
+func (d *DatabaseHandler) CountReceiptsSentSince(action *LegalAction, since time.Time) (int64, error) {
 	var count int64
 	err := d.quiet().Model(&LegalReceiptOutbox{}).
 		Joins("JOIN legal_actions ON legal_actions.reference = legal_receipt_outboxes.legal_action_reference").
 		Where("legal_receipt_outboxes.sent_at >= ?", since).
-		Where(mailboxSQL("legal_actions.email")+" = "+mailboxSQL("?"), email).
+		Where(mailboxSQL("legal_actions.email")+" = "+mailboxSQL("?"), action.Email).
+		Where("action = ? AND name = ? AND contract_identifier = ? AND declaration = ?",
+			action.Action, action.Name, action.ContractIdentifier, action.Declaration).
 		Count(&count).Error
 	return count, err
 }

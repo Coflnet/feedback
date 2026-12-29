@@ -163,10 +163,11 @@ second copy of its personal data.
 
 Mails are sent in the order they are due, up to 50 per worker every 5 seconds.
 Each failed attempt puts a retry 10 minutes further back (at most 60), so new
-mails go first but cannot starve retries. An
-address gets at most 5 receipts in 24 hours (case and a `+tag` are ignored);
-further receipts are postponed with backoff until the window allows them. The
-staff copy is never held back and no declaration is refused. Automatic
+mails go first but cannot starve retries. Each mailbox gets up to 5 receipts
+for the same declaration in 24 hours. Further repeats are retried later.
+If the action, name, contract identifier or declaration text differs, the
+receipt goes out right away. Only email addresses ignore case and a `+tag`.
+The limit never delays the staff copy or blocks a declaration. Automatic
 cancellation waits for the receipt unless the declaration names a payment ID of
 the contract, so it is delayed too. Postponed receipts
 count towards the oldest-pending gauge of `copy="receipt"`.

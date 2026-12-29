@@ -110,32 +110,48 @@ func TestCockroachReceiptCountIgnoresCasePlusTagAndOldOnes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	acceptWithEmail(t, handler, "bomb.target+unsent@example.com", now)
+	action := acceptWithEmail(t, handler, "bomb.target+unsent@example.com", now)
 
-	count, err := handler.CountReceiptsSentSince("bomb.target+new@EXAMPLE.com", now.Add(-receiptThrottleWindow))
+	since := now.Add(-receiptThrottleWindow)
+	count, err := handler.CountReceiptsSentSince(action, since)
 
 	if err != nil || count != 3 {
 		t.Fatalf("count = %d (%v), want 3", count, err)
 	}
+	for _, field := range []*string{&action.Action, &action.Name, &action.ContractIdentifier, &action.Declaration} {
+		original := *field
+		*field += " changed"
+		if count, err := handler.CountReceiptsSentSince(action, since); err != nil || count != 0 {
+			t.Fatalf("count for %q = %d (%v), want 0", *field, count, err)
+		}
+		*field = original
+	}
 }
 
-func TestCockroachSixthReceiptToAPlusTagVariantIsPostponed(t *testing.T) {
+func TestCockroachOnlySixthIdenticalReceiptIsPostponed(t *testing.T) {
 	handler := cancellationTestDB(t)
 	now := time.Now().UTC()
-	for range receiptsPerAddress {
+	for range receiptsPerDeclaration {
 		action := acceptWithEmail(t, handler, "victim@example.com", now.Add(-time.Hour))
 		if err := handler.MarkLegalReceiptSent(receiptRow(t, handler, action.Reference).ID, now); err != nil {
 			t.Fatal(err)
 		}
 	}
 	sixth := acceptWithEmail(t, handler, "Victim+six@example.com", now)
+	other := acceptWithEmail(t, handler, sixth.Email, now)
+	if err := handler.db.Model(other).Update("contract_identifier", "sub_2").Error; err != nil {
+		t.Fatal(err)
+	}
 	mailer := &scriptedMailer{}
-	settle(t, handler, sixth.Reference)
+	settle(t, handler, sixth.Reference, other.Reference)
 
 	NewLegalReceiptWorker(handler, mailer).ProcessOnce(time.Now().UTC())
 
 	row := receiptRow(t, handler, sixth.Reference)
-	if mailer.staffSends != 1 || mailer.receiptSends != 0 || row.SentAt != nil ||
+	if receiptRow(t, handler, other.Reference).SentAt == nil {
+		t.Fatal("receipt for another contract was delayed")
+	}
+	if mailer.staffSends != 2 || mailer.receiptSends != 1 || row.SentAt != nil ||
 		row.StaffSentAt == nil || !row.NextAttemptAt.After(now) {
 		t.Fatalf("staff=%d receipt=%d row=%#v", mailer.staffSends, mailer.receiptSends, row)
 	}

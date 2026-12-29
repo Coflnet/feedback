@@ -20,7 +20,7 @@ type memoryOutboxStore struct {
 	countErr    error
 }
 
-func (s *memoryOutboxStore) CountReceiptsSentSince(string, time.Time) (int64, error) {
+func (s *memoryOutboxStore) CountReceiptsSentSince(*LegalAction, time.Time) (int64, error) {
 	return s.recentSent, s.countErr
 }
 
